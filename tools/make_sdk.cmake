@@ -5,6 +5,8 @@
 #   sdk/src/lzma/...         the LZMA SDK's LZMA decoder, for .chd images (third_party/lzma)
 #   sdk/src/audio/...        custom music's decoders: stb_vorbis, dr_mp3, dr_flac, dr_wav
 #                            (third_party/stb_vorbis, third_party/dr_libs)
+#   sdk/src/recomp_saves/... save sync's engine (third_party/recomp_saves), C++: Setup compiles
+#                            the list's .cpp sources with zig c++ and links with it
 #   sdk/src/runtime/...      runtime sources and headers
 #   sdk/src/frontend/...     windowed frontend
 #   sdk/include/SDL3/        SDL3 headers
@@ -56,7 +58,12 @@ set(FRONTEND_SOURCES
   tools/frontend/showcase.c
   tools/frontend/discord.c
   tools/frontend/music.c
-  tools/frontend/music_codecs.c)
+  tools/frontend/music_codecs.c
+  tools/frontend/savesync.cpp)
+# save sync's engine (C++17), the same files in every port that has it
+set(SYNC_SOURCES
+  recomp_saves_client.cpp
+  recomp_saves_sync.cpp)
 include("${SRC}/tools/rcheevos_sources.cmake")
 
 file(REMOVE_RECURSE "${OUT}")
@@ -65,7 +72,9 @@ foreach(dir cpu pce recomp)
        FILES_MATCHING PATTERN "*.c" PATTERN "*.h")
 endforeach()
 file(COPY "${SRC}/tools/frontend/" DESTINATION "${OUT}/src/frontend"
-     FILES_MATCHING PATTERN "*.c" PATTERN "*.h")
+     FILES_MATCHING PATTERN "*.c" PATTERN "*.cpp" PATTERN "*.h")
+file(COPY "${SRC}/third_party/recomp_saves/" DESTINATION "${OUT}/src/recomp_saves"
+     FILES_MATCHING PATTERN "*.cpp" PATTERN "*.h")
 file(COPY "${SRC}/third_party/rcheevos/include" "${SRC}/third_party/rcheevos/src" "${SRC}/third_party/rcheevos/LICENSE"
      DESTINATION "${OUT}/src/rcheevos")
 # the LZMA SDK's LZMA decoder (.chd images, runtime/pce/chd.c)
@@ -93,6 +102,7 @@ set(list "# compiled by Setup together with build/gen/*.c (-I paths are relative
 string(APPEND list "-Isrc/rcheevos/include\n")
 string(APPEND list "-Isrc/lzma\n")
 string(APPEND list "-Isrc/audio\n")
+string(APPEND list "-Isrc/recomp_saves\n")
 string(APPEND list "src/lzma/LzmaDec.c\n")
 foreach(d ${RCHEEVOS_DEFINES})
   string(APPEND list "-D${d}\n")
@@ -106,5 +116,8 @@ foreach(s ${FRONTEND_SOURCES})
 endforeach()
 foreach(s ${RCHEEVOS_SOURCES})
   string(APPEND list "src/rcheevos/${s}\n")
+endforeach()
+foreach(s ${SYNC_SOURCES})
+  string(APPEND list "src/recomp_saves/${s}\n")
 endforeach()
 file(WRITE "${OUT}/sources.txt" "${list}")

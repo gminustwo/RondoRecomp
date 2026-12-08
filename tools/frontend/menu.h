@@ -31,6 +31,9 @@ typedef enum {
     MENU_UPDATE_INSTALL,   /* ...download and install the newer version (Setup), then restart */
     MENU_UPDATE_PAGE,      /* ...the release's web page */
     MENU_OPEN_MUSIC,       /* Audio page: open the custom music folder in the file manager */
+    MENU_SYNC_KEEP,        /* Save sync page, a conflict: keep this device's save (asks twice) */
+    MENU_SYNC_SERVER,      /* ...use the server's save (asks twice) */
+    MENU_SYNC_RETRY,       /* ...the server was away, or it failed: ask it again */
 } MenuResult;
 
 typedef struct Menu {
@@ -55,7 +58,17 @@ typedef struct Menu {
     char upd_badge[32];    /* ...and beside its Updates row */
     bool updating;         /* an update is being installed: the menu waits for it */
     int upd_pct;           /* ...its step's progress, -1 none */
+    char sync[4][160];     /* Save sync page: its status, or on a conflict the status and the two saves */
+    bool sync_sides;       /* ...sync[2] and sync[3] are a conflict's two saves */
+    char sync_badge[32];   /* ...beside its Save sync row (the state, short) */
+    char sync_note[120];   /* start screen: save sync's line under the title */
+    bool sync_urgent;      /* ...a conflict: the player has to choose */
 } Menu;
+
+/* Save sync (savesync.h): on, its Save sync row on the start screen and in the in-game menu,
+ * and on its page the buttons the state calls for (a conflict's two, or Try again). Called
+ * every frame; changes only what changed. */
+void menu_set_sync(Menu *m, bool on, bool conflict, bool retry);
 
 void menu_open(Menu *m);
 void menu_open_start_screen(Menu *m);

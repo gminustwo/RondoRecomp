@@ -170,6 +170,12 @@ RetroAchievements: the SDK carries rcheevos (`sdk/src/rcheevos`). `sdk/sources.t
 sources, plus `-I` (relative to the SDK) and `-D` lines, which Setup passes to the compiler.
 On Windows the game also links `winhttp`.
 
+Save sync (`tools/frontend/savesync.h`): the SDK carries the shared engine
+(`sdk/src/recomp_saves`, from `third_party/recomp_saves`), which is C++17. Setup compiles the
+list's `.cpp` sources with `zig c++ -std=c++17` (the same options otherwise) and then links with
+`zig c++`, which puts zig's own C++ library in statically; on a first build preparing it adds a
+few seconds to preparing the C library. On Windows the game also links `ws2_32`.
+
 ## macOS
 
 ```sh

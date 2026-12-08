@@ -11,6 +11,14 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 endif()
 
+# Save sync's engine (third_party/recomp_saves) is C++17: the developer build of the game needs a
+# C++ compiler (the players' Setup uses zig c++); without one, rondo is not built here
+include(CheckLanguage)
+check_language(CXX)
+if(CMAKE_CXX_COMPILER)
+  enable_language(CXX)
+endif()
+
 add_library(hucpu STATIC runtime/cpu/huc6280.c runtime/cpu/huc6280_info.c)
 target_include_directories(hucpu PUBLIC runtime)
 
@@ -85,40 +93,59 @@ if(SDL3_INCLUDE_DIR AND SDL3_LIBRARY)
   target_compile_definitions(rcheevos PUBLIC ${RCHEEVOS_DEFINES})
   target_compile_options(rcheevos PRIVATE -w)
 
-  add_executable(rondo WIN32 tools/frontend/main.c tools/frontend/locate.c tools/frontend/game.c tools/frontend/pausemenu.c tools/frontend/prompt.c tools/frontend/moves.c
-    tools/frontend/secret.c tools/frontend/torchglow.c tools/frontend/wide.c tools/frontend/titleart.c tools/frontend/subpix.c tools/frontend/input.c tools/frontend/binds.c tools/frontend/menu.c tools/frontend/settings.c tools/frontend/video.c tools/frontend/theme.c tools/frontend/ui_fonts.c
-    tools/frontend/http.c tools/frontend/achievements.c tools/frontend/update.c tools/frontend/child.c
-    tools/frontend/showcase.c tools/frontend/discord.c ${MUSIC_SOURCES} runtime/recomp/recomp_none.c)
-  target_include_directories(rondo PRIVATE ${SDL3_INCLUDE_DIR} tools/recomp ${MUSIC_INCLUDES})
-  target_link_libraries(rondo PRIVATE pce rcheevos ${SDL3_LIBRARY})
-  if(WIN32)
-    target_link_libraries(rondo PRIVATE winhttp)
-  endif()
   get_filename_component(SDL3_LIBDIR "${SDL3_LIBRARY}" DIRECTORY)
   if(WIN32)
-    # copy SDL3.dll and its non-system dependency so rondo.exe runs outside the toolchain shell
-    foreach(_dll SDL3.dll libiconv-2.dll)
-      find_file(_dll_path_${_dll} ${_dll} HINTS "${SDL3_LIBDIR}/../bin" NO_DEFAULT_PATH)
-      if(_dll_path_${_dll})
-        add_custom_command(TARGET rondo POST_BUILD
-          COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll_path_${_dll}}" "$<TARGET_FILE_DIR:rondo>")
-      endif()
-    endforeach()
     set(SDL3_SDK_LIB "${SDL3_LIBDIR}/libSDL3.dll.a")
   elseif(APPLE)
-    # macOS: as on Linux, libSDL3.0.dylib next to the programs (@executable_path; in the app,
-    # Contents/Frameworks too: tools/mac/build.sh)
     set(SDL3_SDK_LIB "${SDL3_LIBDIR}/libSDL3.0.dylib")
-    add_custom_command(TARGET rondo POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SDL3_SDK_LIB}" "$<TARGET_FILE_DIR:rondo>")
-    set_target_properties(rondo PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "@executable_path")
   else()
-    # Linux: the programs find libSDL3.so.0 next to themselves ($ORIGIN), as in the release
-    # folder, so it is copied there (the file itself, not the symlink)
     set(SDL3_SDK_LIB "${SDL3_LIBDIR}/libSDL3.so.0")
-    add_custom_command(TARGET rondo POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SDL3_SDK_LIB}" "$<TARGET_FILE_DIR:rondo>")
-    set_target_properties(rondo PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+  endif()
+
+  if(CMAKE_CXX_COMPILER)
+    # save sync (tools/frontend/savesync.h): the shared engine and the game's glue to it
+    add_library(recomp_saves STATIC third_party/recomp_saves/recomp_saves_client.cpp
+      third_party/recomp_saves/recomp_saves_sync.cpp tools/frontend/savesync.cpp)
+    set_target_properties(recomp_saves PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(recomp_saves PUBLIC third_party/recomp_saves)
+    find_package(Threads REQUIRED)
+    target_link_libraries(recomp_saves PUBLIC Threads::Threads)
+    if(WIN32)
+      target_link_libraries(recomp_saves PUBLIC ws2_32)
+    endif()
+
+    add_executable(rondo WIN32 tools/frontend/main.c tools/frontend/locate.c tools/frontend/game.c tools/frontend/pausemenu.c tools/frontend/prompt.c tools/frontend/moves.c
+      tools/frontend/secret.c tools/frontend/torchglow.c tools/frontend/wide.c tools/frontend/titleart.c tools/frontend/subpix.c tools/frontend/input.c tools/frontend/binds.c tools/frontend/menu.c tools/frontend/settings.c tools/frontend/video.c tools/frontend/theme.c tools/frontend/ui_fonts.c
+      tools/frontend/http.c tools/frontend/achievements.c tools/frontend/update.c tools/frontend/child.c
+      tools/frontend/showcase.c tools/frontend/discord.c ${MUSIC_SOURCES} runtime/recomp/recomp_none.c)
+    target_include_directories(rondo PRIVATE ${SDL3_INCLUDE_DIR} tools/recomp ${MUSIC_INCLUDES})
+    target_link_libraries(rondo PRIVATE pce rcheevos recomp_saves ${SDL3_LIBRARY})
+    if(WIN32)
+      target_link_libraries(rondo PRIVATE winhttp)
+      # copy SDL3.dll and its non-system dependency (and the C++ library's) so rondo.exe runs
+      # outside the toolchain shell
+      foreach(_dll SDL3.dll libiconv-2.dll libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll)
+        find_file(_dll_path_${_dll} ${_dll} HINTS "${SDL3_LIBDIR}/../bin" NO_DEFAULT_PATH)
+        if(_dll_path_${_dll})
+          add_custom_command(TARGET rondo POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dll_path_${_dll}}" "$<TARGET_FILE_DIR:rondo>")
+        endif()
+      endforeach()
+    elseif(APPLE)
+      # macOS: as on Linux, libSDL3.0.dylib next to the programs (@executable_path; in the app,
+      # Contents/Frameworks too: tools/mac/build.sh)
+      add_custom_command(TARGET rondo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SDL3_SDK_LIB}" "$<TARGET_FILE_DIR:rondo>")
+      set_target_properties(rondo PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "@executable_path")
+    else()
+      # Linux: the programs find libSDL3.so.0 next to themselves ($ORIGIN), as in the release
+      # folder, so it is copied there (the file itself, not the symlink)
+      add_custom_command(TARGET rondo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SDL3_SDK_LIB}" "$<TARGET_FILE_DIR:rondo>")
+      set_target_properties(rondo PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+    endif()
+  else()
+    message(STATUS "No C++ compiler: the developer build of the game (rondo) is not built; Setup and its SDK are")
   endif()
 
   # Setup: imports the player's disc image and builds rondo.exe with zig cc
