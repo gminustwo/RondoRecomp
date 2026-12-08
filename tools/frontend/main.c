@@ -44,6 +44,7 @@
 #include "torchglow.h"
 #include "prompt.h"
 #include "programs.h"
+#include "savesync.h"
 #include "update.h"
 #include "wide.h"
 #include "titleart.h"
@@ -286,7 +287,11 @@ typedef struct Session {
 
 static void flush_bram(Session *ss)
 {
-    if (pce.bram_dirty && ss->bram_path[0]) SDL_SaveFile(ss->bram_path, pce.bram, 0x800);
+    if (pce.bram_dirty && ss->bram_path[0]) {
+        recomp_saves_write_begin();   /* save sync (savesync.h): uploaded once the writes stop */
+        SDL_SaveFile(ss->bram_path, pce.bram, 0x800);
+        recomp_saves_write_end();
+    }
     pce.bram_dirty = false;
 }
 
@@ -422,6 +427,82 @@ static bool open_setup(char *status, size_t n)
     snprintf(setup_after, sizeof setup_after, "%s", exe);
 #endif
     return true;
+}
+
+/* ---- save sync (savesync.h) ---------------------------------------------------------- */
+
+static void sync_log(const char *line) { SDL_Log("[sync] %s", line); }
+
+static int sync_armed;            /* MENU_SYNC_KEEP / _SERVER chosen once: chosen again before */
+static Uint64 sync_armed_until;   /* ...this, it is done */
+
+/* text in lines of at most `width` characters, broken at spaces (the last takes the rest) */
+static void wrap_lines(const char *text, char (*out)[160], int max_lines, int width)
+{
+    for (int n = 0; n < max_lines && *text; n++) {
+        while (*text == ' ') text++;
+        size_t take = strlen(text);
+        if ((int)take > width && n < max_lines - 1) {
+            take = (size_t)width;
+            while (take > 0 && text[take] != ' ') take--;
+            if (take == 0) take = (size_t)width;
+        }
+        if (take > 159) take = 159;
+        memcpy(out[n], text, take);
+        out[n][take] = 0;
+        text += take;
+    }
+}
+
+/* Every frame: the Save sync page's lines, its row's badge and the start screen's line (only
+ * while it is on, or could not start: its page says why), a conflict said once in the game,
+ * and where the player is for the next upload. */
+static void sync_tick(Menu *m, const Pce *p)
+{
+    static int last_phase = RECOMP_SAVES_OFF;
+    static char last_where[64];
+    RecompSavesStatus st;
+    recomp_saves_status(&st);
+    bool on = st.phase != RECOMP_SAVES_OFF, conflict = st.phase == RECOMP_SAVES_CONFLICT;
+    menu_set_sync(m, on, conflict, st.phase == RECOMP_SAVES_OFFLINE || st.phase == RECOMP_SAVES_FAILED);
+    for (int i = 0; i < 4; i++) m->sync[i][0] = 0;
+    m->sync_badge[0] = m->sync_note[0] = 0;
+    m->sync_sides = m->sync_urgent = false;
+    if (!on) return;
+    if (conflict) {
+        wrap_lines(st.text, m->sync, 2, 72);
+        snprintf(m->sync[2], sizeof m->sync[2], "This device's save: changed %s", st.local_when[0] ? st.local_when : "(unknown)");
+        snprintf(m->sync[3], sizeof m->sync[3], "The server's: from %s at %s%s%.60s", st.server_device[0] ? st.server_device : "another device",
+                 st.server_when, st.server_note[0] ? ", " : "", st.server_note);
+        m->sync_sides = m->sync_urgent = true;
+    } else {
+        wrap_lines(st.text, m->sync, 4, 72);
+    }
+    static const char *const badge[] = {"", "Checking...", "Synced", "Uploading...", "Downloading...", "Choose a save", "Offline",
+                                        "Failed"};
+    static const char *const note[] = {"", "asking the server...", "up to date", "uploading the save...", "downloading the save...", "",
+                                       "the server is not reachable: this device's save is used", "it failed (see Save sync)"};
+    if (st.phase > 0 && st.phase < (int)(sizeof badge / sizeof badge[0])) {
+        snprintf(m->sync_badge, sizeof m->sync_badge, "%s", badge[st.phase]);
+        if (conflict)
+            snprintf(m->sync_note, sizeof m->sync_note, "Save sync: %s and this device both changed the save  -  choose one in Save sync",
+                     st.server_device[0] ? st.server_device : "another device");
+        else
+            snprintf(m->sync_note, sizeof m->sync_note, "Save sync: %s", note[st.phase]);
+    }
+    if (conflict && last_phase != RECOMP_SAVES_CONFLICT && !menu_on_start_screen(m))
+        show_osd("Save sync: another device saved too  -  choose a save in the menu");
+    last_phase = st.phase;
+    /* where the player is, for the next upload */
+    char stage[32], where[64];
+    uint8_t s = game_state(p);
+    if ((s == RONDO_PLAYING || s == RONDO_AREA_CHANGE) && game_stage(p, stage, sizeof stage)) {
+        snprintf(where, sizeof where, "%s, %s", stage, p->wram[RONDO_CHARACTER] == 1 ? "Maria" : "Richter");
+        if (strcmp(where, last_where)) {
+            snprintf(last_where, sizeof last_where, "%s", where);
+            rondo_sync_note(where);
+        }
+    }
 }
 
 /* ---- updates (update.h) -------------------------------------------------------------- */
@@ -714,6 +795,13 @@ int main(int argc, char **argv)
         }
     }
     bool test_mode = autotest || features_dir || autotest_start || test_ach || update_dir || setup_arg;
+    /* Save sync (savesync.h): on with save_server.json in the profile folder, never in test runs.
+     * Straight into the game, the server is asked now (while the window opens) and the game
+     * waits for it before it reads its save; with the start screen first, once the save has been
+     * read for it, and Play waits (reading it again). */
+    bool show_start = (!test_mode && !play_now && set.start_screen) || autotest_start || update_dir;
+    bool sync_wanted = !test_mode && !showcase;
+    if (sync_wanted && !show_start) rondo_sync_start(pref_dir, "Rondo Recomp " RONDO_VERSION, sync_log);
     {   /* Audio > Custom music: the player's recordings in the profile's music folder (music.h;
          * made empty so it can be found; not in the tests) */
         snprintf(music_dir, sizeof music_dir, "%smusic/", pref_dir);
@@ -795,6 +883,7 @@ int main(int argc, char **argv)
     Session ss = {0};
     char err[256];
     bool started = false;
+    if (!show_start) recomp_saves_before_boot();   /* (straight into the game: this is its only read) */
     {   /* the chosen language's disc if there is one (a disc on the command line wins) */
         char want[1024];
         if (!disc_arg && disc_for(set.language, &set, disc_path, want, sizeof want))
@@ -806,6 +895,7 @@ int main(int argc, char **argv)
         return 1;
     }
     set.language = ss.language;
+    if (sync_wanted && show_start) rondo_sync_start(pref_dir, "Rondo Recomp " RONDO_VERSION, sync_log);
     /* entry points that run on the interpreter are kept next to rondo.exe; running Setup with
      * --rebuild recompiles them too */
     char misses_path[1024] = "";
@@ -832,7 +922,7 @@ int main(int argc, char **argv)
      * through the queue), 300 frames later the title screen (Play skips the logo and intro);
      * then from power-on again, START (Enter) during the intro's story text skips it too */
     int t_start_loops = 0, t_phase = 0, t_phase_at = 0;
-    if ((!test_mode && !play_now && set.start_screen) || autotest_start || update_dir) {
+    if (show_start) {
         menu_open_start_screen(&menu);
         start_screen_info(&menu, &ss, &set, disc_path);
     }
@@ -1031,6 +1121,7 @@ int main(int argc, char **argv)
                     menu_open_start_screen(&menu);
                     start_screen_info(&menu, &ss, &set, disc_path);
                     skipping = was_rewinding = skip_to_title = false;
+                    recomp_saves_resume();   /* save sync: the save goes up, Play asks again */
                     show_osd("Game saved");
                 } else {
                     show_osd("%.100s", perr);
@@ -1078,6 +1169,8 @@ int main(int argc, char **argv)
                 case MENU_LOAD_STATE: {
                     char path[1200];
                     state_path(path, sizeof path, &ss, set.slot);
+                    /* from the start screen, a state starts the game: save sync's check first */
+                    if (r == MENU_LOAD_STATE && menu_on_start_screen(&menu) && !ach_hardcore()) recomp_saves_before_boot();
                     if (r == MENU_SAVE_STATE) {
                         if (pce_state_save(&pce, path, ss.disc_id, err, sizeof err)) {
                             ach_save_progress(path);
@@ -1113,6 +1206,7 @@ int main(int argc, char **argv)
                     running = false;
                     break;
                 case MENU_PLAY:                /* start screen: the game from power-on */
+                    recomp_saves_before_boot();   /* save sync: the server's save first (a moment at most) */
                     if (start_game(&ss, ss.disc, err, sizeof err)) {
                         menu.open = false;
                         hold_input = true;
@@ -1129,6 +1223,7 @@ int main(int argc, char **argv)
                         menu_open_start_screen(&menu);
                         start_screen_info(&menu, &ss, &set, disc_path);
                         skipping = was_rewinding = skip_to_title = false;
+                        recomp_saves_resume();   /* save sync: the save goes up, Play asks again */
                     } else {
                         snprintf(menu.status, sizeof menu.status, "%.100s", err);
                     }
@@ -1208,6 +1303,34 @@ int main(int argc, char **argv)
                         snprintf(menu.status, sizeof menu.status, "Cannot open it here. The music folder is %.100s", music_dir);
                     break;
                 }
+                case MENU_SYNC_KEEP:           /* Save sync, a conflict: chosen twice */
+                case MENU_SYNC_SERVER: {
+                    RecompSavesStatus st;
+                    recomp_saves_status(&st);
+                    bool keep = r == MENU_SYNC_KEEP;
+                    if (st.phase != RECOMP_SAVES_CONFLICT) break;
+                    if (sync_armed != (int)r || SDL_GetTicks() > sync_armed_until) {
+                        sync_armed = (int)r;
+                        sync_armed_until = SDL_GetTicks() + 5000;
+                        snprintf(menu.status, sizeof menu.status, "%s",
+                                 keep ? "Press again to keep this device's save: it goes up to the server."
+                                 : st.booted ? "Press again to use the server's save: it replaces this device's at the next start."
+                                             : "Press again to use the server's save: it replaces this device's (backed up).");
+                        break;
+                    }
+                    sync_armed = 0;
+                    if (keep) recomp_saves_keep_local();
+                    else recomp_saves_use_server();
+                    snprintf(menu.status, sizeof menu.status, "%s",
+                             keep ? "Keeping this device's save: it goes up to the server."
+                             : st.booted ? "The server's save replaces this device's at the next start (start screen or launch)."
+                                         : "Using the server's save.");
+                    break;
+                }
+                case MENU_SYNC_RETRY:
+                    recomp_saves_retry();
+                    snprintf(menu.status, sizeof menu.status, "Asking the save server again...");
+                    break;
                 case MENU_UPDATE_PAGE: {
                     const UpdateInfo *ui;
                     update_state(&ui, NULL);
@@ -1298,6 +1421,7 @@ int main(int argc, char **argv)
             skipping = was_rewinding = skip_to_title = false;
         }
         if (menu.open) ach_status(menu.ach[0], sizeof menu.ach[0], menu.ach[1], sizeof menu.ach[1]);
+        sync_tick(&menu, &pce);
         if (update_tick(&menu)) {             /* installed: the new version takes over */
             restart = true;
             running = false;
@@ -1898,6 +2022,7 @@ int main(int argc, char **argv)
     }
 
     flush_bram(&ss);
+    recomp_saves_finish();   /* save sync: a save that changed goes up (a few seconds at most) */
     if (!test_mode) settings_save(&set, settings_path);
     if (misses_path[0] && recomp_stats()->miss_entries) recomp_write_misses(misses_path);
     /* rondo.log next to the executable: what ran natively this session */
@@ -1925,6 +2050,7 @@ int main(int argc, char **argv)
                         (unsigned long long)pace_late, (unsigned long long)pace_frames,
                         pace_frames ? 100.0 * (double)pace_late / (double)pace_frames : 0.0, (double)pace_worst / 1e6);
                 if (discord_on) fprintf(lf, "discord: %s\n", discord_status_text());
+                rondo_sync_write_log(lf);
                 fclose(lf);
             }
         }

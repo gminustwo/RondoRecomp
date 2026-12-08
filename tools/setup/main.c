@@ -16,6 +16,7 @@
  *   4. generate  DIR/build/gen: the game's code recompiled to C (see docs/recompiler.md),
  *                using DIR/misses.txt from earlier play sessions as extra entry points
  *   5. build     zig cc: SDK runtime sources + generated code + SDL3 -> DIR/rondo.exe (DIR/rondo)
+ *                (zig c++ for the SDK's C++ sources, save sync's engine, and the link)
  *
  * Defaults: DIR = folder of this program, SDK = DIR/sdk, ZIG = DIR/zig/zig.exe (DIR/zig/zig).
  * Each system's Setup builds the game for its own system.
@@ -374,8 +375,10 @@ typedef struct Job {
 /* Every source compiled to an object of its own, as many at once as the PC has threads
  * (the generated code is split into files of a quarter of a megabyte so that they spread): the
  * build's progress ("Building", to 90%) is the share of the sources' bytes compiled so far.
- * False with g_err set if one fails; what the compiler said is passed on. */
-static bool compile_all(const char *const *cflags, int n_cflags, const char *const *srcs, char (*objs)[1100], int n_srcs)
+ * C++ sources (.cpp: save sync's engine) take cxxflags. False with g_err set if one fails;
+ * what the compiler said is passed on. */
+static bool compile_all(const char *const *cflags, int n_cflags, const char *const *cxxflags, int n_cxxflags,
+                        const char *const *srcs, char (*objs)[1100], int n_srcs)
 {
     long long total = 0, done = 0, sizes[512];
     for (int i = 0; i < n_srcs; i++) {
@@ -394,7 +397,10 @@ static bool compile_all(const char *const *cflags, int n_cflags, const char *con
         while (ok && active < jobs && next < n_srcs) {
             const char *args[96];
             int n = 0;
-            for (int k = 0; k < n_cflags; k++) args[n++] = cflags[k];
+            if (ends_with(srcs[next], ".cpp"))
+                for (int k = 0; k < n_cxxflags; k++) args[n++] = cxxflags[k];
+            else
+                for (int k = 0; k < n_cflags; k++) args[n++] = cflags[k];
             args[n++] = "-c";
             args[n++] = srcs[next];
             args[n++] = "-o";
@@ -537,12 +543,20 @@ static bool build(const char *sdk, const char *zig, const char *out, const char 
         snprintf(name, sizeof name, "%03d.o", i);
         join(objs[i], sizeof objs[i], objdir, name);
     }
+    /* C++ sources (save sync's engine, sdk/src/recomp_saves): the same options for zig c++ */
+    const char *cxxflags[96];
+    int nx = 0;
+    bool any_cxx = false;
+    for (int k = 0; k < nf; k++)
+        cxxflags[nx++] = k == 1 ? "c++" : !strcmp(cflags[k], "-std=c11") ? "-std=c++17" : cflags[k];
+    for (int i = 0; i < ns; i++) any_cxx |= ends_with(srcs[i], ".cpp");
+
     say("    compiling %d source files (runtime + recompiled game code), %d at a time\n", sdk_files + gen_count,
         SDL_GetNumLogicalCPUCores() < 1 ? 1 : SDL_GetNumLogicalCPUCores() > 16 ? 16 : SDL_GetNumLogicalCPUCores());
-    if (!compile_all(cflags, nf, srcs, objs, ns)) return false;
+    if (!compile_all(cflags, nf, cxxflags, nx, srcs, objs, ns)) return false;
 
     link[nl++] = zig;
-    link[nl++] = "cc";
+    link[nl++] = any_cxx ? "c++" : "cc";     /* zig c++ links its C++ library in (static) */
     link[nl++] = "-target";
     link[nl++] = ZIG_TARGET;
     link[nl++] = "-O2";                         /* (the C library and compiler-rt as compiled before) */
@@ -560,6 +574,7 @@ static bool build(const char *sdk, const char *zig, const char *out, const char 
     }
     link[nl++] = opt_l;
     link[nl++] = "-lwinhttp";                 /* RetroAchievements' server (tools/frontend/http.c) */
+    link[nl++] = "-lws2_32";                  /* save sync's server (sdk/src/recomp_saves) */
     link[nl++] = "-Wl,--subsystem,windows";   /* GUI program: zig cc ignores -mwindows */
 #elif defined(__APPLE__)
     link[nl++] = opt_l;

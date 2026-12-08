@@ -11,13 +11,14 @@
 #include "video.h"
 
 enum { PAGE_MAIN, PAGE_VIDEO, PAGE_GAMEPLAY, PAGE_CHEATS, PAGE_CONTROLS, PAGE_START, PAGE_ACH, PAGE_UPDATE, PAGE_IMPROVE, PAGE_WIDE,
-       PAGE_AUDIO, PAGE_COUNT };
+       PAGE_AUDIO, PAGE_SYNC, PAGE_COUNT };
 /* (a page's selected row is kept in Menu.sel: with more pages than it held, the last pages
  * wrote theirs over the status line, and their help lines showed as a lone "?") */
 _Static_assert(PAGE_COUNT <= (int)(sizeof ((Menu *)0)->sel / sizeof ((Menu *)0)->sel[0]), "Menu.sel holds every page");
 
 /* IT_EDIT: a text field (arg 0: the Settings string at field, n_choices its size; arg 1: the
- * password, kept in the Menu); IT_INFO: a status line, Menu.ach[arg] (0-1), Menu.upd[arg - 2] */
+ * password, kept in the Menu); IT_INFO: a status line, Menu.ach[arg] (0-1), Menu.upd[arg - 2]
+ * (2-6), Menu.sync[arg - 7] (7-10) */
 typedef enum { IT_ACTION, IT_PAGE, IT_CHOICE, IT_TOGGLE, IT_TEXT, IT_BACK, IT_BIND, IT_EDIT, IT_INFO } ItemKind;
 
 typedef struct Item {
@@ -204,9 +205,20 @@ static const Item UPDATE_ITEMS[] = {
     {IT_BACK, "Back", 0, 0, NULL, 0, 0, 0},
 };
 
+/* Save sync's page (savesync.h): its status lines, then Back; menu_set_sync adds the buttons
+ * its state calls for, and its row to the start screen and the in-game menu */
+static const Item SYNC_ITEMS[] = {
+    {IT_INFO, "", 7, 0, NULL, 0, 0, 0},
+    {IT_INFO, "", 8, 0, NULL, 0, 0, 0},
+    {IT_INFO, "", 9, 0, NULL, 0, 0, 0},
+    {IT_INFO, "", 10, 0, NULL, 0, 0, 0},
+    {IT_BACK, "Back", 0, 0, NULL, 0, 0, 0},
+};
+#define SYNC_LINES 4
+
 /* parent -1: a root (the in-game menu, the start screen); the option pages return to
- * whichever root opened them */
-static const struct { const char *title; const Item *items; int n; int parent; } PAGES[PAGE_COUNT] = {
+ * whichever root opened them. (Not const: menu_set_sync gives three of them rows of its own.) */
+static struct { const char *title; const Item *items; int n; int parent; } PAGES[PAGE_COUNT] = {
     {"Paused", MAIN_ITEMS, (int)(sizeof MAIN_ITEMS / sizeof MAIN_ITEMS[0]), -1},
     {"Video", VIDEO_ITEMS, (int)(sizeof VIDEO_ITEMS / sizeof VIDEO_ITEMS[0]), PAGE_MAIN},
     {"Gameplay", GAMEPLAY_ITEMS, (int)(sizeof GAMEPLAY_ITEMS / sizeof GAMEPLAY_ITEMS[0]), PAGE_MAIN},
@@ -218,6 +230,7 @@ static const struct { const char *title; const Item *items; int n; int parent; }
     {"Graphic enhancements", IMPROVE_ITEMS, (int)(sizeof IMPROVE_ITEMS / sizeof IMPROVE_ITEMS[0]), PAGE_VIDEO},
     {"Widescreen (experimental)", WIDE_ITEMS, (int)(sizeof WIDE_ITEMS / sizeof WIDE_ITEMS[0]), PAGE_VIDEO},
     {"Audio", AUDIO_ITEMS, (int)(sizeof AUDIO_ITEMS / sizeof AUDIO_ITEMS[0]), PAGE_MAIN},
+    {"Save sync", SYNC_ITEMS, (int)(sizeof SYNC_ITEMS / sizeof SYNC_ITEMS[0]), PAGE_MAIN},
 };
 
 /* What the selected item does: the footer's help line. */
@@ -293,6 +306,10 @@ static const struct { const char *label, *help; } HELP[] = {
     {"Check now", "Ask GitHub for the latest version again."},
     {"Check at launch", "Ask GitHub (github.com/" "gminustwo/RondoRecomp) for a newer version at each launch."},
     {"Release page", "Open the new version's page on GitHub in your web browser."},
+    {"Save sync", "Your save on your own save server: what it holds, and which save to keep when two differ."},
+    {"Keep this device's save", "It goes up to the server; the other device's stays in the server's history. Press twice."},
+    {"Use the server's save", "It replaces this device's (kept in save-sync/backups); once the game has started, at the next start. Press twice."},
+    {"Try again", "Ask the save server again now."},
 };
 
 static int parent_of(const Menu *m, int page)
@@ -341,6 +358,65 @@ static int first_selectable(int page)
     for (int i = 0; i < PAGES[page].n; i++)
         if (selectable(&PAGES[page].items[i])) return i;
     return 0;
+}
+
+/* Save sync (menu.h): the start screen and the in-game menu with its row (after Updates, after
+ * RetroAchievements), its page with the buttons its state calls for */
+static const Item SYNC_ROW = {IT_PAGE, "Save sync", PAGE_SYNC, 0, NULL, 0, 0, 0};
+static const Item SYNC_KEEP = {IT_ACTION, "Keep this device's save", MENU_SYNC_KEEP, 0, NULL, 0, 0, 0};
+static const Item SYNC_SERVER = {IT_ACTION, "Use the server's save", MENU_SYNC_SERVER, 0, NULL, 0, 0, 0};
+static const Item SYNC_RETRY = {IT_ACTION, "Try again", MENU_SYNC_RETRY, 0, NULL, 0, 0, 0};
+static Item main_rows[sizeof MAIN_ITEMS / sizeof MAIN_ITEMS[0] + 1];
+static Item start_rows[sizeof START_ITEMS / sizeof START_ITEMS[0] + 1];
+static Item sync_rows[SYNC_LINES + 4];
+
+static int with_sync_row(Item *rows, const Item *items, int n, const char *after)
+{
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        rows[k++] = items[i];
+        if (!strcmp(items[i].label, after)) rows[k++] = SYNC_ROW;
+    }
+    return k;
+}
+
+void menu_set_sync(Menu *m, bool on, bool conflict, bool retry)
+{
+    static int built;   /* (PAGES is shared): 0 off, 1 on, 2 a conflict, 3 Try again */
+    int want = !on ? 0 : conflict ? 2 : retry ? 3 : 1;
+    if (want == built) return;
+    built = want;
+    const char *was = m->page == PAGE_SYNC ? PAGES[PAGE_SYNC].items[m->sel[PAGE_SYNC]].label : NULL;
+    if (!on) {
+        PAGES[PAGE_MAIN].items = MAIN_ITEMS;
+        PAGES[PAGE_MAIN].n = (int)(sizeof MAIN_ITEMS / sizeof MAIN_ITEMS[0]);
+        PAGES[PAGE_START].items = START_ITEMS;
+        PAGES[PAGE_START].n = (int)(sizeof START_ITEMS / sizeof START_ITEMS[0]);
+        PAGES[PAGE_SYNC].items = SYNC_ITEMS;
+        PAGES[PAGE_SYNC].n = (int)(sizeof SYNC_ITEMS / sizeof SYNC_ITEMS[0]);
+        if (m->page == PAGE_SYNC) m->page = m->root;
+        return;
+    }
+    PAGES[PAGE_MAIN].items = main_rows;
+    PAGES[PAGE_MAIN].n = with_sync_row(main_rows, MAIN_ITEMS, (int)(sizeof MAIN_ITEMS / sizeof MAIN_ITEMS[0]), "RetroAchievements");
+    PAGES[PAGE_START].items = start_rows;
+    PAGES[PAGE_START].n = with_sync_row(start_rows, START_ITEMS, (int)(sizeof START_ITEMS / sizeof START_ITEMS[0]), "Updates");
+    int k = 0;
+    for (int i = 0; i < SYNC_LINES; i++) sync_rows[k++] = SYNC_ITEMS[i];
+    if (conflict) {
+        sync_rows[k++] = SYNC_KEEP;
+        sync_rows[k++] = SYNC_SERVER;
+    }
+    if (retry) sync_rows[k++] = SYNC_RETRY;
+    sync_rows[k++] = SYNC_ITEMS[SYNC_LINES];   /* Back */
+    PAGES[PAGE_SYNC].items = sync_rows;
+    PAGES[PAGE_SYNC].n = k;
+    if (m->page == PAGE_SYNC) {   /* the same row stays chosen, or the page's first button */
+        int sel = first_selectable(PAGE_SYNC);
+        for (int i = 0; was && i < k; i++)
+            if (selectable(&sync_rows[i]) && !strcmp(sync_rows[i].label, was)) sel = i;
+        m->sel[PAGE_SYNC] = sel;
+    }
 }
 
 void menu_open(Menu *m)
@@ -766,6 +842,14 @@ static void draw_rows(SDL_Renderer *ren, const Frame *F, const Menu *m, const Se
             draw_table_row(ren, F, y, it->label, F->text_px * 0.95f, a);
             continue;
         }
+        if (it->kind == IT_INFO && it->arg >= 7) {   /* Save sync: its status, a conflict's two saves */
+            const char *line = m->sync[it->arg - 7];
+            bool side = m->sync_sides && it->arg >= 9;
+            th_text(ren, TH_FONT_UI, th_fit(ren, TH_FONT_UI, F->text_px * 0.85f, line, (F->x1 - F->x0) - 80 * u, 0),
+                    (F->x0 + F->x1) * 0.5f, y, th_fade(side ? th_alpha(TH_GOLD, 220) : TH_TEXT, a), line, 0.5f, 0.5f, 0,
+                    TH_NONE);
+            continue;
+        }
         if (it->kind == IT_INFO) {
             const char *line = it->arg < 2 ? m->ach[it->arg] : m->upd[it->arg - 2];
             float w = (F->x1 - F->x0) - 80 * u;
@@ -855,6 +939,12 @@ static void draw_rows(SDL_Renderer *ren, const Frame *F, const Menu *m, const Se
                         th_fade((SDL_Color){255, 214, 120, (Uint8)(255 * glow)}, a), m->upd_badge, 1.0f, 0.5f, 0,
                         th_fade(th_alpha(TH_EMBER, 160), a));
             }
+            if (it->arg == PAGE_SYNC && m->sync_badge[0]) {    /* its state; a conflict glows as a newer version does */
+                float glow = m->sync_urgent ? 0.75f + 0.25f * sinf(t * 3.0f) : 1.0f;
+                th_text(ren, TH_FONT_UI, F->text_px * 0.85f, F->x1 - 44 * u, y,
+                        th_fade(m->sync_urgent ? (SDL_Color){255, 214, 120, (Uint8)(255 * glow)} : th_alpha(TH_GOLD, 170), a),
+                        m->sync_badge, 1.0f, 0.5f, 0, m->sync_urgent ? th_fade(th_alpha(TH_EMBER, 160), a) : TH_NONE);
+            }
         }
     }
 }
@@ -922,6 +1012,13 @@ static void draw_start_title(SDL_Renderer *ren, const Frame *F, const Menu *m, f
         th_text(ren, TH_FONT_UI, th_fit(ren, TH_FONT_UI, 13 * u, m->notice, info_w, 0), ix,
                 iy + (F->stacked ? 34 : 44) * u, th_fade((SDL_Color){255, 218, 140, (Uint8)(255 * glow)}, a), m->notice,
                 0.5f, 0.5f, 0, th_fade(th_alpha(TH_EMBER, 170), a));
+    }
+    if (m->sync_note[0]) {   /* save sync, under the notice (a conflict glows as it does) */
+        float glow = 0.8f + 0.2f * sinf(t * 2.5f);
+        float sy = iy + (F->stacked ? 34 : 44) * u + (m->notice[0] ? 18 * u : 0);
+        th_text(ren, TH_FONT_UI, th_fit(ren, TH_FONT_UI, (m->sync_urgent ? 12.5f : 11) * u, m->sync_note, info_w, 0), ix, sy,
+                th_fade(m->sync_urgent ? (SDL_Color){255, 218, 140, (Uint8)(255 * glow)} : TH_TEXT_DIM, a), m->sync_note,
+                0.5f, 0.5f, 0, m->sync_urgent ? th_fade(th_alpha(TH_EMBER, 170), a) : th_fade(th_alpha((SDL_Color){0, 0, 0, 255}, 150), a));
     }
 }
 
