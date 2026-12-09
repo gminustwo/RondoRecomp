@@ -84,6 +84,7 @@ static const Item START_ITEMS[] = {
     {IT_PAGE, "RetroAchievements", PAGE_ACH, 0, NULL, 0, 0, 0},
     {IT_PAGE, "Updates", PAGE_UPDATE, 0, NULL, 0, 0, 0},
     {IT_ACTION, "Setup (add a disc, rebuild)", MENU_SETUP, 0, NULL, 0, 0, 0},
+    {IT_ACTION, "Buy Me a Coffee", MENU_BUY_ME_A_COFFEE, 0, NULL, 0, 0, 0},
     {IT_ACTION, "Quit", MENU_QUIT, 0, NULL, 0, 0, 0},
 };
 static const Item VIDEO_ITEMS[] = {
@@ -245,6 +246,7 @@ static const struct { const char *label, *help; } HELP[] = {
     {"Cheats", "Infinite health, hearts and lives; Maria."},
     {"Controls", "The buttons and keys: change any of them."},
     {"Setup (add a disc, rebuild)", "Open Setup to add the other language's disc or rebuild; this closes."},
+    {"Buy Me a Coffee", "Support the port: open buymeacoffee.com/rengar in your web browser."},
     {"Quit", "Close Rondo Recomp."},
     {"Resume", "Back to the game."},
     {"Save state", "Keep this moment in the slot below."},

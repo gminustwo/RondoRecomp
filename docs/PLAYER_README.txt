@@ -210,7 +210,8 @@ rondo.exe opens on a start screen; the game itself starts only when you choose P
 (START, Enter, A, or a click; it goes on to the game's title screen, past the logo and
 intro, unless Skip cinematics is Never). The menu also has the language, loading a save
 state, the option pages below, Updates (see Updates above), Setup (to add the other
-language's disc or rebuild; rondo.exe closes so Setup can rebuild it) and Quit. Controller, keyboard and mouse all
+language's disc or rebuild; rondo.exe closes so Setup can rebuild it), Buy Me a Coffee
+(the developer's support page, buymeacoffee.com/rengar, in your web browser) and Quit. Controller, keyboard and mouse all
 work; the line at the bottom of the menu says what the selected item does. Menu, Start
 screen comes back to it. Gameplay, Start screen at launch: Off goes straight into the
 game (rondo.exe --play does that once).

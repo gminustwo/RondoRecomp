@@ -34,6 +34,7 @@ typedef enum {
     MENU_SYNC_KEEP,        /* Save sync page, a conflict: keep this device's save (asks twice) */
     MENU_SYNC_SERVER,      /* ...use the server's save (asks twice) */
     MENU_SYNC_RETRY,       /* ...the server was away, or it failed: ask it again */
+    MENU_BUY_ME_A_COFFEE,  /* start screen: the developer's Buy Me a Coffee page in the web browser */
 } MenuResult;
 
 typedef struct Menu {
