@@ -1338,6 +1338,13 @@ int main(int argc, char **argv)
                         snprintf(menu.status, sizeof menu.status, "Cannot open a web browser: %.80s", SDL_GetError());
                     break;
                 }
+                case MENU_BUY_ME_A_COFFEE:     /* start screen: the developer's support page */
+                    SDL_Log("[launcher] opening Buy Me a Coffee");
+                    if (!SDL_OpenURL(BUY_ME_A_COFFEE_URL)) {
+                        SDL_Log("[launcher] the browser didn't open: %s", SDL_GetError());
+                        snprintf(menu.status, sizeof menu.status, "Cannot open a web browser: %.80s", SDL_GetError());
+                    }
+                    break;
                 default:
                     break;
                 }

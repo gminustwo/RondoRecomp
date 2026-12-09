@@ -20,6 +20,8 @@
 #include <stddef.h>
 
 #define UPDATE_REPO "gminustwo/RondoRecomp"
+/* the developer's Buy Me a Coffee page (the README's badge): the start screen's Buy Me a Coffee */
+#define BUY_ME_A_COFFEE_URL "https://buymeacoffee.com/rengar"
 
 #ifdef _WIN32
 #define UPDATE_SYSTEM "windows-x64"
