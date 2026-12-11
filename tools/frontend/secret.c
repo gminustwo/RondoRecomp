@@ -128,6 +128,7 @@ static struct {
 } s;
 
 static void fight_reset(void);
+static void fight_lost(Pce *p);
 
 static bool hidden_seen;   /* (see in_hidden) */
 
@@ -434,6 +435,10 @@ void secret_frame(Pce *p, bool on)
     if (!made) make_layout(), made = true;
     uint8_t pad = p->pad, press = pad & (uint8_t)~s.prev;
     s.prev = pad;
+    /* (dead in the fight: as the game starts the stage again (sub-state 0; 4 is the death
+     * itself, the arena still shown), or the area left) */
+    if (p->wram[W_AREA] != AREA || (p->wram[RONDO_HEALTH] == 0 && game_state(p) == RONDO_PLAYING && p->wram[RONDO_SUB] == 0))
+        fight_lost(p);
     if (p->wram[W_AREA] != AREA || !data_ok(p)) {
         if (s.pending == 0) { s.open = false; s.code = 0; }
         return;
@@ -2762,6 +2767,21 @@ static void fight_reset(void)
     fs.finale_t = -1;
     fs.n_bat = 0;   /* (a state loaded, or the room left: its map is drawn afresh) */
 }
+/* Richter killed in the fight (or the area left in the middle of it, as the stage starts again
+ * after a death): it is over, Death and Maria back at their cards. The easter egg's frame stops
+ * running outside the area, so the fight was left as it was: back through the door after
+ * respawning, the arena came up again from where it had been, Richter stuck at its side. Its
+ * snapshot for save states goes too. (A won fight stays won.) */
+static void fight_lost(Pce *p)
+{
+    if (fs.state == FIGHT_NONE || fs.state == FIGHT_WON) return;
+    ledge_floor(p, false);
+    fight_reset();          /* (the game plays its own music for a death: ours is just dropped) */
+    sound_extra_stop();
+    uint8_t *m = at(p, B_ROOMS, FIGHT_SAVE);
+    if (m && !memcmp(m, "RFGT", 4)) memset(m, 0xFF, FIGHT_SAVE_END - FIGHT_SAVE);
+}
+
 static void fight_start(Pce *p)
 {
     if (fs.state == FIGHT_NONE && fight_load(p)) {
