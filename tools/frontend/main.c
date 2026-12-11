@@ -1695,6 +1695,7 @@ int main(int argc, char **argv)
                 }
                 video.src_wide_full = have;
             }
+            video.zoom = wide.zoom && !art;
         }
         if (features_dir && !t_shots && pce.frame >= 17880) {
             /* screenshots: 16:9 window with each picture mode and screen effect, then the menu

@@ -28,6 +28,11 @@ void subpix_frame(Pce *p, bool on);
  * has a fraction of its own while it follows the camera. */
 void subpix_after_frame(const Pce *p);
 
+/* An object the game fixes to the screen that widescreen moves with the camera itself, in
+ * whole pixels, as the room (the throne room's moon behind its window: wide.c): its sprites
+ * moved as the camera's layer, not as the game's screen. Kept until turned off; slot < 0x58. */
+void subpix_with_camera(int slot, bool on);
+
 /* The last picture (src: w x h pixels, pitch pixels a row; its column 0 is framebuffer column
  * x_off) built k (1 to SUBPIX_K_MAX) times as wide into dst (w * k x h, dst_pitch pixels a row).
  * Returns whether anything in it was moved by a fraction. */

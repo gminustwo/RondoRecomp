@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "game.h"
+#include "subpix.h"
 
 /* A change to the game: `len` bytes at physical bank:offset, applied only when the bytes
  * there are `orig` (so other code loaded into the same RAM is left alone). An `orig` of
@@ -740,6 +741,8 @@ int wide_extent(double window_aspect, double picture_aspect)
 static uint8_t fade_t[0x58];
 #define OBJ_XL 0x0BC8
 #define OBJ_XH 0x0B70
+#define OBJ_YL 0x0CD0
+#define OBJ_YH 0x0C78
 #define OBJ_FACING 0x0AC0    /* 0 = facing right (the hit test turns boxes round by it) */
 #define OBJ_TYPE 0x0A10
 #define OBJ_LAYER 0x0F38     /* & $7F: the scroll layer the object moves with (0 = the camera) */
@@ -872,6 +875,9 @@ static const struct { uint8_t area, room; uint16_t cam; uint8_t quiet[4]; bool l
     {0x0E, 0x00, 0x0200, {0}, true, true},
     /* an arena of the host's own (secret.c), its camera held at page 3 while it is fought */
     {0x10, 0x01, 0x0300, {0}, false, false},
+    /* Dracula, both parts: the throne room at the level's left end (the sides past it are
+     * ours: throne_side) */
+    {0x2E, 0x05, 0x0100, {0}, false, false},
 };
 
 static bool open_arena(const uint8_t *r)
@@ -1327,6 +1333,49 @@ static void leave_drawn(Pce *p, bool leaving, int cam)
     }
 }
 
+/* After a door that scrolls into the next room with no room start (area $2C room 8's left
+ * door into room $A: the camera goes a screen left, the room and limits change, nothing is
+ * redrawn), the game has drawn the new room only as far as it streams past the camera (80 px).
+ * Standing at the new room's right end puts the whole extra width on the left, 140 px: the
+ * last 60 were the clock tower's map columns drawn with the brick room's tiles, junk, until
+ * Richter walked left. So the map columns written since the leaving started are noted, and
+ * after it, on the door side, the picture is black from the first column the game has not
+ * drawn since (stale_cut). Ends as the next leaving starts (a room start draws every column). */
+static uint8_t col_fresh[128];
+static int stale_side;       /* -1 left, 1 right, 0 none */
+static bool stale_leaving;   /* (the last frame was a leaving) */
+static void stale_track(Pce *p, uint8_t s, const uint8_t *r)
+{
+    static const int map_w[4] = {32, 64, 128, 128};
+    int mw = map_w[(p->vdc.reg[9] >> 4) & 3];
+    bool leaving = s == RONDO_PLAYING && r[0x31] == 0x03;
+    if (leaving && !stale_leaving) {
+        memset(col_fresh, 0, sizeof col_fresh);
+        stale_side = (int16_t)(r[OBJ_XL] | r[OBJ_XH] << 8) < 128 ? -1 : 1;
+    }
+    stale_leaving = leaving;
+    if (!stale_side) return;
+    const uint8_t *wr = vdc_bat_written();
+    for (int i = 0; i < VDC_BAT_WATCH && i < mw * 64; i++)
+        if (wr[i]) col_fresh[i % mw] = 1;
+}
+/* the picture X (framebuffer) where black starts (side < 0: black left of it; > 0: from it
+ * on), or -1: none. orig: the framebuffer X of the original 256 pixels' first. */
+static int stale_cut(const Pce *p, int orig, int fb_w)
+{
+    static const int map_w[4] = {32, 64, 128, 128};
+    if (!stale_side || stale_leaving) return -1;
+    int mw = map_w[(p->vdc.reg[9] >> 4) & 3], bx = vdc_row_scroll()[0];
+    if (stale_side < 0) {
+        for (int x = orig - 1; x >= 0; x--)
+            if (!col_fresh[(((bx + x - orig) >> 3) % mw + mw) % mw]) return x + 1;
+    } else {
+        for (int x = orig + 256; x < fb_w; x++)
+            if (!col_fresh[(((bx + x - orig) >> 3) % mw + mw) % mw]) return x;
+    }
+    return -1;
+}
+
 static void sides_kept(const Vdc *d, bool leaving, int cam, int away)
 {
     int mh = (d->reg[9] & 0x40) ? 64 : 32;
@@ -1372,6 +1421,7 @@ static void sides_kept(const Vdc *d, bool leaving, int cam, int away)
  * ease from the last picture's shift, w->shift: the same answer.) */
 #define SHIFT_EASE 3
 static int shift_ease;   /* frames of easing left (set while leaving) */
+static bool leave_blank;  /* the picture went all blank while leaving (no easing after) */
 static int ease_side;    /* the side away from the door, still drawn from the room left behind
                           * (leave_vram) as the picture eases (-1 left, 1 right, 0 none) */
 static int hud_last;     /* the HUD's last offset (place_hud), eased with the picture */
@@ -1400,6 +1450,11 @@ static int picture_shift_to(Wide *w, const uint8_t *r, int cam, int left, int ri
         return b < 0 ? (b + beyond < 0 ? b + beyond : 0) : (b - beyond > 0 ? b - beyond : 0);
     }
     int shift = w->calm ? 0 : edge_shift(left, right, ext);
+    /* A room whose whole width fits in the picture (the giant bat's hall, area $1C/$1E room 1:
+     * limits $300-$380, 384 px in a 396 px picture): the picture is held at the room's
+     * middle while the camera goes across it. (By the walls alone it drifted 12 px with the
+     * camera, a black strip coming and going at one side.) */
+    if (!w->calm && hi - lo <= 2 * ext) shift = (lo + hi) / 2 - cam;
     if (keep) w->inside_shift = shift;
     return shift;
 }
@@ -1408,6 +1463,80 @@ static int picture_shift_to(Wide *w, const uint8_t *r, int cam, int left, int ri
  * picture is shifted (Level ends) for the camera as it stands once this frame has moved it:
  * so the HUD is put again as the building starts, the camera moved by then (put before the
  * frame it would be a step behind, jittering by a pixel as the camera steps 1 and 2 px). */
+/* After the win the moon behind the window glass (kind $A2) is fixed to the screen, where
+ * the camera at $100 has it, low in the window's corner. Walked away from $100 (the arena made
+ * walkable) it slid across the glass and out of the window: put by the camera's distance from
+ * $100, as the sprites are built (the camera moved by then: put before the frame it was a
+ * step behind and jittered), and moved up into the middle of the window to be seen. What
+ * was added is taken back first (the game leaves its place alone). */
+#define MOON_DX (-20)   /* (its lit edge down the middle of the glass) */
+#define MOON_DY (-32)
+#define MOON_X0 128     /* (where the game keeps it, all through the fight) */
+#define MOON_Y0 64
+static int moon_dx[OBJ_SLOTS], moon_dy[OBJ_SLOTS];
+/* A save state or rewind brings back the moon with the move it had then (in the game's RAM)
+ * but not moon_dx/dy (ours): moved again on top, it stood off the window. After such a jump
+ * (moon_jumped, from wide_frame: the frame count not the next one) the moon still where the
+ * game keeps it, or where it was moved from there (any move, any camera), is put back at its
+ * place by the camera now. */
+static bool moon_jumped;
+static uint64_t moon_frame = UINT64_MAX;
+static void moon_at_build(Pce *p)
+{
+    uint8_t *r = p->wram;
+    bool on = p->vdc.wide && game_state(p) == RONDO_PLAYING && r[AREA] == 0x2E && r[ROOM] == 0x05 && walk_lo >= 0;
+    int cam = (r[CAM_PAGE] & 0x0F) << 8 | r[CAM_XL];
+    bool jumped = moon_jumped;
+    moon_jumped = false;
+    for (int i = 0x10; i < OBJ_SLOTS; i++) {
+        subpix_with_camera(i, on && r[OBJ_KIND + i] == 0xA2);   /* (smooth scrolling: with the room) */
+        if (r[OBJ_KIND + i] != 0xA2) { moon_dx[i] = moon_dy[i] = 0; continue; }
+        int wx = on ? wrap(0x100 - cam) + MOON_DX : 0, wy = on ? MOON_DY : 0;
+        int y = (int16_t)(uint16_t)(r[OBJ_YL + i] | r[OBJ_YH + i] << 8);
+        if (jumped && r[AREA] == 0x2E && r[ROOM] == 0x05 && (y == MOON_Y0 || y == MOON_Y0 + MOON_DY)) {
+            int nx = (MOON_X0 + wx) & 0xFFFF, ny = (MOON_Y0 + wy) & 0xFFFF;
+            r[OBJ_XL + i] = (uint8_t)nx;
+            r[OBJ_XH + i] = (uint8_t)(nx >> 8);
+            r[OBJ_YL + i] = (uint8_t)ny;
+            r[OBJ_YH + i] = (uint8_t)(ny >> 8);
+            moon_dx[i] = wx;
+            moon_dy[i] = wy;
+            continue;
+        }
+        if (wx == moon_dx[i] && wy == moon_dy[i]) continue;
+        int nx = ((r[OBJ_XL + i] | r[OBJ_XH + i] << 8) - moon_dx[i] + wx) & 0xFFFF;
+        int ny = ((r[OBJ_YL + i] | r[OBJ_YH + i] << 8) - moon_dy[i] + wy) & 0xFFFF;
+        r[OBJ_XL + i] = (uint8_t)nx;
+        r[OBJ_XH + i] = (uint8_t)(nx >> 8);
+        r[OBJ_YL + i] = (uint8_t)ny;
+        r[OBJ_YH + i] = (uint8_t)(ny >> 8);
+        moon_dx[i] = wx;
+        moon_dy[i] = wy;
+    }
+}
+
+/* Dracula's teleport (70:B2E3): his new place picked from a table of places on the 4:3 screen
+ * (70:B305: 32 to 224), only its low byte stored (70:B2EC), as the camera never moves in his
+ * room. Walked across the 16:9 picture it does: the place is then off by the camera's move
+ * from $100, and the high byte left from wherever he was (a move past the 4:3 screen's edge
+ * made it 1 or $FF: 256 px off, out of the picture). At the call that follows the store
+ * (405D, checked by its return address and the code before it) the place is put back on the
+ * room as the picture shows it. */
+static const uint8_t DRAC_TELEPORT[] = {0x9D, 0xC8, 0x2B, 0xA9, 0x76, 0x9D, 0xD0, 0x2C, 0xA0, 0x18, 0x20, 0x5D, 0x40};
+static void dracula_at_teleport(Pce *p)
+{
+    uint8_t *r = p->wram;
+    if (p->cpu.mpr[5] != 0x70 || !p->page[0x70] || memcmp(p->page[0x70] + 0x12EC, DRAC_TELEPORT, sizeof DRAC_TELEPORT))
+        return;
+    if (r[0x100 + ((p->cpu.s + 1) & 0xFF)] != 0xF8 || r[0x100 + ((p->cpu.s + 2) & 0xFF)] != 0xB2) return;
+    if (!p->vdc.wide || game_state(p) != RONDO_PLAYING || r[AREA] != 0x2E || r[ROOM] != 0x05 || walk_lo < 0) return;
+    int i = p->cpu.x, cam = (r[CAM_PAGE] & 0x0F) << 8 | r[CAM_XL];
+    if (i >= OBJ_SLOTS) return;
+    int nx = (r[OBJ_XL + i] + 0x100 - cam) & 0xFFFF;
+    r[OBJ_XL + i] = (uint8_t)nx;
+    r[OBJ_XH + i] = (uint8_t)(nx >> 8);
+}
+
 static void hud_at_build(Wide *w, Pce *p)
 {
     const uint8_t *r = p->wram;
@@ -1458,8 +1587,6 @@ static int ghost = -1;                /* the slot holding the copy */
 static uint8_t ghost_frame;
 static int ghost_world;               /* its X in the level: the camera + its screen X */
 static int ghost_world_y;             /* ... and its Y (up a stair the camera moves up) */
-#define OBJ_YL 0x0CD0
-#define OBJ_YH 0x0C78
 static int cam_y_of(const uint8_t *r) { return (r[CAM_Y_PAGE] & 0x0F) << 8 | r[CAM_Y]; }
 
 /* The door's look: the sprite patterns its pieces use (the sprite table entries round the
@@ -1686,7 +1813,12 @@ static void on_entry(Pce *p, void *ctx)
         edge_spawns_at_build(ctx, p);
         door_ghost(p, ((Wide *)ctx)->want);   /* (the door's copy made in the frame it goes) */
         ghost_place(p);
+        moon_at_build(p);
         hud_at_build(ctx, p);
+        return;
+    }
+    if (pc == 0x405D) {
+        dracula_at_teleport(p);
         return;
     }
     if (p->cpu.mpr[5] != 0x6F || !p->page[0x6F] || pc < 0xA000 || pc >= 0xC000) return;
@@ -2123,7 +2255,249 @@ static int side_recipe(const uint8_t *wr, uint64_t wr_frame, const Vdc *d, int m
     return sides;
 }
 
+/* Laid-out sides: Stage 3's chalice hall (area $34 room 1, one screen, kept 4:3). Left: the
+ * hall going on, overgrown, from its own map: its ledge stack and pillar stubs against the
+ * sky, the mossy band, its brick, and the vine-cracked floor run on out (patches of it on the
+ * wall's foot), each tile drawn flipped (laid out from the room's left edge going in, as a
+ * mirror). Right: the statue room the right door leads to, as its own map draws it there
+ * (stone, brick, a cross window, the statue's edge, the grey floor, its door; the hall's
+ * own doorways left as the game has them). The statue room's entries are
+ * kept here (the map holds them past the hall only when come in from there); its tiles are
+ * the area's, loaded with the hall. */
+static const uint16_t HALL_RIGHT[29][VDC_SIDE_TILES] = {
+    {0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B},
+    {0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B},
+    {0x112A, 0x112B, 0xD187, 0xD186, 0xD187, 0xD186, 0xD187, 0xD186, 0xD187, 0xD186, 0xD187, 0xD186},
+    {0x113A, 0x113B, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187},
+    {0x112A, 0x112B, 0xD187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186},
+    {0x113A, 0x113B, 0xD186, 0xC187, 0xC186, 0xC18A, 0x0110, 0xC18A, 0xC186, 0xC187, 0xC186, 0xC187},
+    {0x112A, 0x112B, 0xD187, 0xC186, 0xC187, 0xC18A, 0x0110, 0xC18A, 0xC187, 0xC186, 0xC187, 0xC186},
+    {0x113A, 0x113B, 0xD186, 0xC187, 0xC18A, 0x0110, 0x0110, 0x0110, 0xC186, 0xC187, 0xC186, 0xC187},
+    {0x112A, 0x112B, 0xD187, 0xC186, 0xC187, 0xC18A, 0x0110, 0xC18A, 0xC1F5, 0xC1F6, 0xC187, 0xC186},
+    {0x113A, 0x113B, 0xD186, 0xC187, 0xC186, 0xC18A, 0x0110, 0xC18A, 0xC1F7, 0xC1F8, 0xC220, 0xC221},
+    {0x112A, 0x112B, 0xD187, 0xC186, 0xC187, 0xC18A, 0x0110, 0xC18A, 0xC1FA, 0xC1FB, 0xC222, 0xC186},
+    {0x113A, 0x113B, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC1FD, 0xC1FE, 0xC223, 0xC187},
+    {0x112A, 0x112B, 0xD187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC201, 0xC202, 0xC187, 0xC186},
+    {0x113A, 0x113B, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC205, 0xC206, 0xC186, 0xC187},
+    {0x112A, 0x112B, 0xD187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC207, 0xC208, 0xC187, 0xC186},
+    {0x113A, 0x113B, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC209, 0xC20A, 0xC20B, 0xC187},
+    {0x0111, 0x0111, 0xD187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0x1165, 0x1166, 0x1165, 0x1166},
+    {0x0111, 0x0111, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0x1167, 0x1168, 0x1167, 0x1168},
+    {0x0111, 0x0111, 0xD187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xD187, 0xD186, 0xD187, 0xD186},
+    {0x0111, 0x0111, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187},
+    {0x0111, 0x0111, 0xD187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186},
+    {0x0111, 0x0111, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187},
+    {0x0111, 0x0111, 0xD187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186},
+    {0x0111, 0x0111, 0xD186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187, 0xC186, 0xC187},
+    {0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B},
+    {0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B},
+    {0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B, 0x112A, 0x112B},
+    {0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B, 0x113A, 0x113B},
+    {0x0110, 0x0110, 0x0110, 0x0110, 0x0110, 0x0110, 0x0110, 0x0110, 0x0110, 0x0110, 0x0110, 0x0110},
+};
+static int laid_flip;   /* sides laid out drawn flipped (VDC_SIDE_LEFT / RIGHT) */
+/* the hall's left side, k tiles out from its left wall (column c0 of the map), at row `rel`
+ * from its top: an entry of the hall's own map (drawn flipped) */
+static uint16_t hall_left(const Vdc *d, int mw, int mh, int top, int c0, int rel, int k)
+{
+#define HE(c, r) d->vram[((top + (r)) & (mh - 1)) * mw + ((c0 + (c)) & (mw - 1))]
+    uint16_t e;
+    if (rel < 10) e = k >= 1 && k <= 6 ? HE(2 + k - 1, rel) : HE(10, 0);   /* ledges, sky */
+    else if (rel < 12) e = HE(8 + k % 8, rel);                              /* mossy band */
+    else if (rel < 24) e = HE(8 + k % 8, 12 + (rel - 12) % 12);              /* brick */
+    else e = HE(16 + k % 8, 24 + (rel - 24) % 4);                            /* cracked floor */
+    if ((rel == 22 || rel == 23) && k >= 2 && k <= 5) e = HE(16 + k - 2, 24 + rel - 22);
+    if ((rel == 20 || rel == 21) && k >= 5 && k <= 8) e = HE(26 + k - 5, 24 + rel - 20);
+    return e;
+}
+/* is the hall's map at column c0 (its pillar stub at the top, the cracked floor, its wall) */
+static bool hall_at(const Vdc *d, int mw, int mh, int top, int c0)
+{
+    return HE(5, 0) == 0xB1A4 && HE(16, 24) == 0x6122 && HE(0, 0) == 0x112A && HE(1, 0) == 0x112B &&
+           HE(25, 0) == 0xB1A4 && HE(30, 0) == 0x112A;
+#undef HE
+}
+static uint16_t throne_side(const Vdc *d, int mw, int mh, int top, int c0, int row, int col);
+static bool throne_room(const uint8_t *wr, const Vdc *d);
+static int laid_sides(const uint8_t *wr, const Vdc *d, int mw, int mh, int first)
+{
+    if (throne_room(wr, d) && mw >= 64) {   /* (Dracula's throne room kept 4:3: throne_side) */
+        const uint16_t *tmy = vdc_row_map_y();
+        int ttop = (tmy[0] >> 3) & (mh - 1);
+        for (int r = 0; r < mh; r++)
+            for (int k = 0; k < VDC_SIDE_TILES; k++) {
+                side_l[r * VDC_SIDE_TILES + k] = throne_side(d, mw, mh, ttop, first, r, first - 1 - k);
+                side_r[r * VDC_SIDE_TILES + k] = throne_side(d, mw, mh, ttop, first, r, first + 32 + k);
+            }
+        return VDC_SIDE_LEFT | VDC_SIDE_RIGHT;
+    }
+    if (wr[AREA] != 0x34 || wr[ROOM] != 0x01) return 0;
+    const uint16_t *my = vdc_row_map_y();
+    int top = (my[0] >> 3) & (mh - 1);
+    if (!hall_at(d, mw, mh, top, first)) return 0;
+    for (int rel = 0; rel < 29 && rel < mh; rel++) {
+        int r = (top + rel) & (mh - 1);
+        uint16_t *l = &side_l[r * VDC_SIDE_TILES], *rt = &side_r[r * VDC_SIDE_TILES];
+        for (int k = 0; k < VDC_SIDE_TILES; k++) {
+            rt[k] = HALL_RIGHT[rel][k];
+            l[k] = hall_left(d, mw, mh, top, first, rel, k);
+        }
+    }
+    laid_flip = VDC_SIDE_LEFT;
+    return VDC_SIDE_LEFT | VDC_SIDE_RIGHT;
+}
+
+/* Scrolling into the hall through the statue room's door, the camera comes in from the right
+ * with the picture wide: left of the hall's wall the map was blank until the hall started and
+ * its sides came in all at once. So while the hall's wall is in the picture, outside the hall
+ * itself, its left side is drawn into the map beside it by place (vdc_set_map_fill, entries
+ * flipped as the side is: VDC_FILL_FLIP), coming in with the scroll. */
+static uint16_t hall_fill[64 * VDC_FILL_W];
+static bool hall_fill_on(Pce *p, int ext)
+{
+    static const int map_w[4] = {32, 64, 128, 128};
+    const Vdc *d = &p->vdc;
+    const uint8_t *wr = p->wram;
+    if (wr[AREA] != 0x34 || !ext) return false;
+    int mw = map_w[(d->reg[9] >> 4) & 3], mh = (d->reg[9] & 0x40) ? 64 : 32;
+    if (mw > VDC_FILL_W) return false;
+    const uint16_t *my = vdc_row_map_y(), *rs = vdc_row_scroll();
+    int top = (my[0] >> 3) & (mh - 1), bx = rs[0] & 0x3FF;
+    /* (the hall's wall: a map column in the picture, the 4:3 part or beside it) */
+    for (int x = -ext; x < 256 + ext; x += 8) {
+        int c0 = ((bx + x) >> 3) & (mw - 1);
+        if (!hall_at(d, mw, mh, top, c0)) continue;
+        for (int q = 0; q < 64 * VDC_FILL_W; q++) hall_fill[q] = VDC_SIDE_NONE;
+        for (int rel = 0; rel < 29 && rel < mh; rel++) {
+            int r = (top + rel) & (mh - 1);
+            for (int k = 0; k < VDC_SIDE_TILES; k++)
+                hall_fill[r * VDC_FILL_W + ((c0 - 1 - k) & (mw - 1))] =
+                    hall_left(d, mw, mh, top, c0, rel, k) | VDC_FILL_FLIP;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* Dracula's throne room (area $2E room 5, one screen at $100 for the fight): beside it, the
+ * room's own blue wallpaper (map entries $21A3 / $21A4, chequered) above the floor, the
+ * floor and its frieze carried on below in step with the room's (they repeat every 12
+ * columns), the wallpaper faded as a band (vdc_set_side_band: black at the room's wall,
+ * brightest a third of the way out, black by the picture's edge; the floor at full
+ * brightness). The entry for map row `row`, column `col`, the room's first column c0. */
+#define THRONE_FLOOR 24   /* the floor's first row, from the room's top */
+static uint16_t throne_side(const Vdc *d, int mw, int mh, int top, int c0, int row, int col)
+{
+    if (((row - top) & (mh - 1)) < THRONE_FLOOR) return ((row + col) & 1) ? 0x21A4 : 0x21A3;
+    return d->vram[row * mw + ((c0 + (((col - c0) % 12) + 12) % 12) & (mw - 1))];
+}
+/* the throne room, as drawn for the fight's first part: its wallpaper and the dais's foot
+ * where they are (the second part, Dracula's beast, draws a sea of blue over the whole map
+ * in the same room: its sides are its own, as the game draws them) */
+/* the throne room's top row in the map, or -1: the map's top (the second part's sea is
+ * drawn below it, and while it dissolves back the lines show either), else as line 100 has it */
+static int throne_top(const uint8_t *wr, const Vdc *d)
+{
+    if (wr[AREA] != 0x2E || wr[ROOM] != 0x05) return -1;
+    static const int map_w[4] = {32, 64, 128, 128};
+    int mw = map_w[(d->reg[9] >> 4) & 3], mh = (d->reg[9] & 0x40) ? 64 : 32;
+    if (mw < 64) return -1;
+    int c0 = (0x100 >> 3) & (mw - 1);
+    int tops[2] = {0, ((vdc_row_map_y()[100] - 100) >> 3) & (mh - 1)};
+    for (int i = 0; i < 2; i++) {
+        int top = tops[i];
+#define TE(c, rr) d->vram[((top + (rr)) & (mh - 1)) * mw + ((c0 + (c)) & (mw - 1))]
+        if (TE(15, 16) == 0x32EF && TE(13, 16) == 0x21A4 && TE(14, 16) == 0x21A3) return top;
+#undef TE
+    }
+    return -1;
+}
+static bool throne_room(const uint8_t *wr, const Vdc *d) { return throne_top(wr, d) >= 0; }
+/* the room's sides as the picture scrolls (walking in, and the fight's lock from there): the
+ * map past its left end, and once the camera is locked past its right one as well (the
+ * corridor walked in through, up to then), filled by place (into hall_fill) */
+static bool throne_fill_on(Pce *p, int lo, bool locked)
+{
+    static const int map_w[4] = {32, 64, 128, 128};
+    const Vdc *d = &p->vdc;
+    int mw = map_w[(d->reg[9] >> 4) & 3], mh = (d->reg[9] & 0x40) ? 64 : 32;
+    if (mw > VDC_FILL_W || mw < 64) return false;
+    int top = throne_top(p->wram, d);
+    if (top < 0) return false;
+    int c0 = (lo >> 3) & (mw - 1);
+    for (int q = 0; q < 64 * VDC_FILL_W; q++) hall_fill[q] = VDC_SIDE_NONE;
+    /* (as far as the picture reaches with the room made walkable: two sides' width; the
+     * room's own 32 rows only, the sea below them its own) */
+    for (int r = 0; r < mh; r++)
+        for (int k = 0; k < 24; k++) {
+            if (((r - top) & (mh - 1)) >= 32) continue;
+            int cl = c0 - 1 - k, cr = c0 + 32 + k;
+            hall_fill[r * VDC_FILL_W + (cl & (mw - 1))] = throne_side(d, mw, mh, top, c0, r, cl);
+            if (locked) hall_fill[r * VDC_FILL_W + (cr & (mw - 1))] = throne_side(d, mw, mh, top, c0, r, cr);
+        }
+    return true;
+}
+
 static int room_walled;   /* the sides room_sides carried on or laid out (not mirrored) */
+
+/* The ending's credits (a story scene, $30 = 09, in the throne room's area and room): Richter
+ * rides past sky, mountains and forest that loop round the whole 512-pixel map, each band at
+ * its own speed, over grass that stands still and fills only the map's first 256 pixels (its
+ * other half blank). Shown wide: the map as it is, and the grass's blank half filled with the
+ * grass mirrored at both of its edges (into hall_fill, by map position). The scenes before
+ * it (the castle's tower, its front, Richter on the cliff as it falls) are pictures of 256
+ * pixels with nothing beside them: zoomed to fill the screen (Wide.zoom: by the host, at the
+ * screen's size, so their pixels stay even), the sprites and flashes in them with it. ENDING_* for what it is, or 0. */
+enum { ENDING_WIDE = 1, ENDING_ZOOM = 2 };
+static int credits_fill(Pce *p)
+{
+    static const int map_w[4] = {32, 64, 128, 128};
+    const Vdc *d = &p->vdc;
+    const uint8_t *r = p->wram;
+    int mw = map_w[(d->reg[9] >> 4) & 3], mh = (d->reg[9] & 0x40) ? 64 : 32;
+    if (game_state(p) != RONDO_SCENE || r[AREA] != 0x2E || r[ROOM] != 0x05 || mw != 64 || mh != 64) return 0;
+    int grass = 0, full = 0;
+    for (int q = 0; q < 64 * VDC_FILL_W; q++) hall_fill[q] = VDC_SIDE_NONE;
+    /* (the scene's rows, 0-31: the credits' names are written below them; the grass is the
+     * half-filled rows below the last full one, the forest's foot, not the clouds above) */
+    int half[32] = {0};
+    for (int row = 0; row < 32; row++) {
+        const uint16_t *m = &d->vram[row * mw];
+        bool blank = true, own = false;
+        for (int c = 33; c < 64; c++) if (m[c] != m[32]) blank = false;
+        for (int c = 0; c < 32; c++) if (m[c] != m[32]) own = true;
+        if (own && !blank) full = row + 1;
+        half[row] = blank && own;
+    }
+    for (int row = full; row < 32; row++) {
+        const uint16_t *m = &d->vram[row * mw];
+        if (!half[row]) continue;
+        grass++;
+        for (int k = 0; k < 16; k++) {
+            hall_fill[row * VDC_FILL_W + 32 + k] = m[31 - k] | VDC_FILL_FLIP;
+            hall_fill[row * VDC_FILL_W + 63 - k] = m[k] | VDC_FILL_FLIP;
+        }
+    }
+    /* (the scene's own map: mountains and forest all across it, the grass's half) */
+    if (grass >= 4 && grass <= 12 && full >= 16) return ENDING_WIDE;
+    /* ... and THE END after it (the credits faded out): its words in the first 256 pixels of
+     * a map blank all round them, shown wide as it is (blank beside them, as above them); the
+     * scenes' pictures likewise in the first 256 pixels, but filling them (zoomed); and the
+     * black between them wide too, so the picture keeps its size */
+    /* (the fire before them: flames all across the map, shown wide as they are) */
+    if (full >= 20 && !grass) return ENDING_WIDE;
+    if (full) return 0;
+    for (int q = 0; q < 64 * VDC_FILL_W; q++) hall_fill[q] = VDC_SIDE_NONE;   /* (no words mirrored) */
+    uint16_t blank = d->vram[32];
+    int words = 0;
+    for (int row = 0; row < 32; row++)
+        for (int c = 0; c < 64; c++) {
+            uint16_t e = d->vram[row * mw + c];
+            if (e != blank && c >= 32) return 0;
+            words += e != blank;
+        }
+    return words >= 24 * 24 ? ENDING_ZOOM : ENDING_WIDE;
+}
 
 static bool room_sides(Pce *p, int sky)
 {
@@ -2233,6 +2607,8 @@ static bool room_sides(Pce *p, int sky)
     n_side_lantern = 0;
     room_patched = false;
     if (!sky) room_walled |= side_recipe(p->wram, p->frame, d, mw, mh, first, last);
+    laid_flip = 0;
+    if (!sky) room_walled |= laid_sides(p->wram, d, mw, mh, first);
     return true;
 }
 
@@ -2353,8 +2729,12 @@ static bool tile_blank(const Vdc *d, uint16_t e)
  * its camera, locked there, can show: one section of the old deck's end (4 x 3 cells, its
  * rail and hull) was left floating in the sea at the wider picture's left. Pieces of up to
  * 16 cells, none of them in the 4:3 picture's columns, touching nothing but sky. Drawn over
- * (the map fill), the game's map is left as it is. */
+ * (the map fill), the game's map is left as it is. Not a piece of 4 cells or fewer: the
+ * fight's little wooden stands on the rigging (2 x 2 cells each, in the map, alone in the sky)
+ * were drawn as sky as soon as they left the 4:3 columns, popping in and out as the camera
+ * went by. */
 #define ORPHAN_MAX 16
+#define ORPHAN_MIN 5
 static int sky_room(const uint8_t *r);
 static bool orphans_fill(Pce *p, int cam, bool have)
 {
@@ -2391,7 +2771,7 @@ static bool orphans_fill(Pce *p, int cam, bool have)
                     cells[n][0] = (int16_t)rr, cells[n][1] = (int16_t)cc, n++;
                 }
             }
-            if (n > ORPHAN_MAX || in_view) continue;
+            if (n > ORPHAN_MAX || n < ORPHAN_MIN || in_view) continue;
             if (!have && !any)
                 for (int i = 0; i < 64 * VDC_FILL_W; i++) scenery[i] = VDC_SIDE_NONE;
             for (int i = 0; i < n; i++) {
@@ -2414,6 +2794,7 @@ static bool orphans_fill(Pce *p, int cam, bool have)
 /* (in an arena made walkable, rows only a quarter drawn are filled too: the columns past the
  * art there (a chimney's top) come into the 4:3 pixels, where nothing else covers them) */
 static bool scenery_loose;
+static bool rows_reset;   /* (the rows were forgotten: the playfield's offset kept is too) */
 static bool scenery_fill(Pce *p, int cam)
 {
     static const int map_w[4] = {32, 64, 128, 128};
@@ -2433,6 +2814,7 @@ static bool scenery_fill(Pce *p, int cam)
         memset(scenery_rows, 0, sizeof scenery_rows);
         memset(rows_apart_n, 0, sizeof rows_apart_n);
         memset(rows_pf_n, 0, sizeof rows_pf_n);
+        rows_reset = true;
         for (int k = 0; k < CAM_HISTORY; k++) cams[k] = cam;
         return false;
     }
@@ -2454,13 +2836,45 @@ static bool scenery_fill(Pce *p, int cam)
     /* (the playfield's scroll is the camera's in most of the game; in some places it stands a
      * few pixels off it (Stage 1's castle approach: 14 px; the wyvern's arena: 256), and every line looked scrolled
      * apart: nothing was learned and the railing band's undrawn columns showed bare at the
-     * area's start. So the playfield's offset is the scroll of the line the hero stands on) */
+     * area's start. So the playfield's offset is the scroll most lines across the hero share.
+     * (One line, 16 px above his middle, fell in a parallax band at Stage 3's cave of spiked
+     * balls (area $14 room 5): the real ground rows looked apart, and their gaps beside the
+     * picture were filled with rock that came and went as he walked.) It is read under his
+     * feet while he stands on something and kept while he is in the air: at the top of a
+     * jump his whole body is up in that band, and a few jumps made the ground rows scenery
+     * again (a row of rock tops left floating in the dark beside the picture) */
     {
+        static int pf_off, pf_y = -9999, pf_still;
+        static bool pf_have;
         const uint8_t *r = p->wram;
-        int hy = (int16_t)(r[OBJ_YL] | r[OBJ_YH] << 8) - 16;
-        if (hy >= 0 && hy < rows && !blank_line[hy]) {
-            int off = (((rs[hy] & 0x1FF) - cam + 256) & 0x1FF) - 256;
-            span_lo += off, span_hi += off;
+        int hy = (int16_t)(r[OBJ_YL] | r[OBJ_YH] << 8);
+        pf_still = hy == pf_y ? pf_still + 1 : 0;
+        pf_y = hy;
+        /* (no speed up or down and not in a jump's state ($0A, $0B: the top of a jump holds
+         * his Y for several frames) */
+        bool grounded = pf_still >= 2 && !r[0x0E30] && !r[0x0E88] &&
+                        r[0x0EE0] != 0x0A && r[0x0EE0] != 0x0B;
+        if (rows_reset) pf_have = false, rows_reset = false;
+        int offs[48], n_off = 0, best = 0, best_n = 0;
+        /* (standing, the lines just under his feet (his Y is his middle, 22 px above them)
+         * are the ground he stands on; on a high ledge the band could be behind all of him) */
+        int y0 = grounded ? hy + 22 : hy - 16, y1 = grounded ? hy + 30 : hy + 20;
+        for (int y = y0; y <= y1; y++) {
+            if (y < 0 || y >= rows || blank_line[y]) continue;
+            offs[n_off++] = (((rs[y] & 0x1FF) - cam + 256) & 0x1FF) - 256;
+        }
+        for (int i = 0; i < n_off; i++) {
+            int same = 0;
+            for (int j = 0; j < n_off; j++) same += offs[j] == offs[i];
+            if (same > best_n) best_n = same, best = offs[i];
+        }
+        if (best_n && (grounded || !pf_have)) {
+            pf_off = best;
+            pf_have = grounded;
+            span_lo += best, span_hi += best;
+        } else if (pf_have) {
+            /* (kept from a frame or more ago: the camera's lag then may differ by a pixel or two) */
+            span_lo += pf_off - 2, span_hi += pf_off + 2;
         }
     }
     for (int y = 0; y < rows; y++) {
@@ -2578,6 +2992,82 @@ static bool scenery_fill(Pce *p, int cam)
     return any;
 }
 
+/* Backdrops of sprites: a picture held still on the screen, behind the background, made of
+ * 32-px pieces side by side, drawn only as far as the 4:3 screen goes. At the river
+ * (area $28 room 3) the distant hills are two such objects (kind $A8, screen X 64
+ * and 192: pieces from 64 to 256, two rows) and they stopped at the 4:3 picture's right
+ * edge, dark sky past it. Such a row (4 pieces or more, one palette and height, unchanged
+ * for BAND_STILL frames) touching an edge of the 4:3 picture is carried on past it by its
+ * own pieces, round and round (host-drawn, behind the game's sprites). */
+#define BAND_PIECES 8
+#define BAND_ROWS 4
+#define BAND_STILL 8
+#define BAND_MAX (BAND_ROWS * 2 * ((2 * WIDE_MAX + 31) / 32 + 1))
+static VdcExtraSprite band_spr[BAND_MAX];
+static int backdrop_band(Pce *p)
+{
+    static uint32_t last_sum;
+    static int still;
+    const uint16_t *sat = p->vdc.satb;
+    struct { int y; uint16_t attr; int n; int16_t x[BAND_PIECES]; uint16_t pat[BAND_PIECES]; } rows[BAND_ROWS];
+    int n_rows = 0;
+    for (int i = 0; i < 64; i++) {
+        const uint16_t *e = &sat[i * 4];
+        uint16_t attr = e[3];
+        if ((attr & 0x80) || !(attr & 0x100)) continue;   /* (behind the background, 32 wide) */
+        int x = (e[1] & 0x3FF) - 32, y = (e[0] & 0x3FF) - 64;
+        if (x < 0 || x > 224 || (x & 31) || y < 0 || y >= 240) continue;
+        int k = 0;
+        while (k < n_rows && !(rows[k].y == y && rows[k].attr == attr)) k++;
+        if (k == n_rows) {
+            if (n_rows == BAND_ROWS) continue;
+            rows[k].y = y, rows[k].attr = attr, rows[k].n = 0, n_rows++;
+        }
+        bool dup = false;
+        for (int j = 0; j < rows[k].n; j++) dup |= rows[k].x[j] == x;
+        if (dup || rows[k].n == BAND_PIECES) continue;
+        rows[k].x[rows[k].n] = (int16_t)x, rows[k].pat[rows[k].n] = e[2], rows[k].n++;
+    }
+    /* (the same pieces frame after frame: a backdrop, not something moving) */
+    /* (in any order: the game turns its sprite table round from frame to frame; and up or
+     * down as a whole: the hills follow the camera down the river by a pixel now and then) */
+    uint32_t sum = 0;
+    int top = 240;
+    for (int k = 0; k < n_rows; k++) if (rows[k].y < top) top = rows[k].y;
+    for (int k = 0; k < n_rows; k++)
+        for (int j = 0; j < rows[k].n; j++) {
+            uint32_t h = 2166136261u;
+            h = (h ^ (uint32_t)((rows[k].y - top) << 16 | rows[k].attr)) * 16777619u;
+            h = (h ^ (uint32_t)(rows[k].x[j] << 16 | rows[k].pat[j])) * 16777619u;
+            sum += h * 2654435761u;
+        }
+    still = sum == last_sum ? still + 1 : 0;
+    last_sum = sum;
+    if (still < BAND_STILL) return 0;
+    int n = 0;
+    for (int k = 0; k < n_rows; k++) {
+        /* the run: pieces every 32 px, none missing */
+        int lo = 256, hi = -32;
+        for (int j = 0; j < rows[k].n; j++) {
+            if (rows[k].x[j] < lo) lo = rows[k].x[j];
+            if (rows[k].x[j] > hi) hi = rows[k].x[j];
+        }
+        int width = hi + 32 - lo;
+        if (rows[k].n < 4 || width != rows[k].n * 32) continue;
+        uint16_t pat_at[8];
+        for (int j = 0; j < rows[k].n; j++) pat_at[(rows[k].x[j] - lo) / 32] = rows[k].pat[j];
+        for (int side = 0; side < 2; side++) {
+            if (side == 0 ? hi != 224 : lo != 0) continue;   /* (touching that edge) */
+            for (int m = 1; m * 32 <= 2 * WIDE_MAX + 31 && n < BAND_MAX; m++) {
+                int x = side == 0 ? hi + 32 * m : lo - 32 * m;
+                int c = ((((x - lo) / 32) % rows[k].n) + rows[k].n) % rows[k].n;
+                band_spr[n++] = (VdcExtraSprite){(int16_t)x, (int16_t)rows[k].y, (uint16_t)((pat_at[c] >> 1) & 0x3FF), rows[k].attr};
+            }
+        }
+    }
+    return n;
+}
+
 /* A frame wide_frame leaves alone (below): only the picture's shift (the host's own) set
  * for the camera the game built its sprites with, as the HUD was placed for (hud_at_build).
  * Left as it was, the HUD (placed for the new camera) stood a camera step off for that
@@ -2596,6 +3086,8 @@ static void shift_only(Wide *w, Pce *p)
 
 void wide_frame(Wide *w, Pce *p)
 {
+    if (p->frame != moon_frame + 1) moon_jumped = true;   /* (a save state or rewind: moon_at_build) */
+    moon_frame = p->frame;
     /* A frame can end with the CPU still in code of ours (a slow frame: the sprite builder,
      * 72:8000, running on through our pieces in bank $00 at $FA00-$FFFF, mapped at $E000).
      * Taking the changes out then (as a stage ends: leaving play) put the RTS filler back
@@ -2701,6 +3193,7 @@ void wide_frame(Wide *w, Pce *p)
     /* objects' tiles kept from columns drawn over them (keep_tiles) */
     keep_tiles(p, want && s == RONDO_PLAYING && scrolls && w->patched && objects_on);
     leave_drawn(p, s == RONDO_PLAYING && r[0x31] == 0x03, drawn);
+    stale_track(p, s, r);
     vdc_bat_written_clear();   /* (the next frame's writes, for keep_tiles) */
     /* A boss locks the camera to one screen of a room it scrolled through (Stage 2's: the
      * limits close in on the arena, with no new room): the picture stays wide, the map
@@ -2715,6 +3208,15 @@ void wide_frame(Wide *w, Pce *p)
         walls_of(w->open_lo, w->open_hi, drawn, &left, &right);
         scrolls = true;
     }
+    /* Dracula's throne room (area $2E room 5): the fight locks the camera at $100, the left
+     * end of the level, where 4:3 has the throne in the middle; Level ends put the level's
+     * end at the picture's left edge (all the extra width on the right, the throne 70 px
+     * left of the middle). The level's end is taken as no wall here, the picture centred
+     * as the camera comes to it, and past it the room's sides (throne_side, throne_fill_on). */
+    bool throne = want && s == RONDO_PLAYING && r[AREA] == 0x2E && r[ROOM] == 0x05 &&
+                  (walk || (limit_lo(r) == 0x100 && wrap(drawn - 0x100) >= 0 && wrap(drawn - 0x100) < ext + 16));
+    /* (made walkable, arena_walk: the room as wide as the picture, held still by its limits) */
+    if (throne && !walk && left > -ext - 8) left = -ext - 8;
     int mw = (p->vdc.reg[9] >> 4) & 3;         /* background map width: 64+ tiles needed */
     /* a boss room with no wall at its sides (open_arena; Video > Open arenas) */
     bool arena = want && w->open_arenas && s == RONDO_PLAYING && !scrolls && open_arena(r);
@@ -2722,8 +3224,18 @@ void wide_frame(Wide *w, Pce *p)
      * scenery scrolls past (their layers loop round the whole map), drawn as the game draws
      * them; and open arenas, likewise. Others (vertical shafts, boss rooms, rooms entered
      * before widescreen was turned on) keep the 4:3 picture. */
+    /* Dracula's second part (the beast, area $2E room 5, the camera at $100): the game draws
+     * it in the map's lower half (line 100 shows it), a sea of blue right across all 512 pixels, its rows
+     * scrolled in waves, so it was kept 4:3 (no sides for rows scrolled apart) when not
+     * walked into: shown wide, as the game draws it */
+    bool beast = want && s == RONDO_PLAYING && !scrolls && mw >= 1 && r[AREA] == 0x2E && r[ROOM] == 0x05 &&
+                 limit_lo(r) == 0x100 && limit_hi(r) == 0x100 && ((vdc_row_map_y()[100] >> 3) & 63) >= 32;
     bool show = want && s == RONDO_PLAYING && mw >= 1 &&
-                (scrolls ? w->patched || walk : arena || (!w->patched && w->scenery_moving >= 45));
+                (scrolls ? w->patched || walk : arena || beast || (!w->patched && w->scenery_moving >= 45));
+    /* (its first line still shows the map's top, the throne room's: a bar across the whole
+     * wide picture, a 4:3 line before; drawn as the sea's next line) */
+    vdc_set_top_copy(want && s == RONDO_PLAYING && r[AREA] == 0x2E && r[ROOM] == 0x05 &&
+                     ((vdc_row_map_y()[100] >> 3) & 63) >= 32 && ((vdc_row_map_y()[0] >> 3) & 63) < 32);
     /* sprites past the 256 pixels are built only while the picture is wide */
     if (!show) hit_patches(p, false);   /* (out before the code they call) */
     set_patches(p, DRAW_PATCHES, show);
@@ -2770,8 +3282,12 @@ void wide_frame(Wide *w, Pce *p)
     /* (mirrored sides fade out and are drawn flipped, an exact mirror; carried ones neither) */
     int mirrored = walls ? (VDC_SIDE_LEFT | VDC_SIDE_RIGHT) & ~room_walled : 0;
     vdc_set_side_fade(mirrored);
-    vdc_set_side_flip(mirrored);
-    vdc_set_extra_sprites(walls && n_side_lantern ? side_lantern : NULL, walls ? n_side_lantern : 0);
+    vdc_set_side_flip(mirrored | (walls ? laid_flip : 0));
+    if (walls) vdc_set_extra_sprites(n_side_lantern ? side_lantern : NULL, n_side_lantern);
+    else {
+        int n_band = show && s == RONDO_PLAYING ? backdrop_band(p) : 0;
+        vdc_set_extra_sprites(n_band ? band_spr : NULL, n_band);
+    }
     vdc_set_map_patch(walls && room_patched ? room_patch : NULL);
     /* a menu sliding over to another page (its scroll moved in the last few frames): the
      * pages themselves across the whole picture (vdc_set_side_real) */
@@ -2782,7 +3298,11 @@ void wide_frame(Wide *w, Pce *p)
         w->menu_bxr = bxr;
     }
     vdc_set_side_real(menu && w->menu_moved < 4);
-    if (!show && !menu && !walls) ext = 0;
+    /* the ending's credits: wide, the map as it is with the grass filled (credits_fill) */
+    int ending = !show && !menu && !walls && want ? credits_fill(p) : 0;
+    bool credits = ending != 0;
+    w->zoom = ending == ENDING_ZOOM;
+    if (!show && !menu && !walls && !credits) ext = 0;
 
     /* In a scene drawn wide over its looping scenery, a band of rows that stands still with
      * nothing in the original 256 pixels holds something parked in the part of its 512-pixel
@@ -2799,7 +3319,7 @@ void wide_frame(Wide *w, Pce *p)
     const uint8_t *blank = vdc_row_bg_blank();
     const uint8_t *edge = vdc_row_bg_edge();
     int rows = p->vdc.fb_h < PCE_FB_MAX_H ? p->vdc.fb_h : PCE_FB_MAX_H;
-    bool clip_parked = ext && !scrolls && !menu && !walls && !arena, any_parked = false;
+    bool clip_parked = ext && !scrolls && !menu && !walls && !arena && !credits, any_parked = false;   /* (not the ending's: its still pictures are no parked bands) */
     for (int y = 0; y < PCE_FB_MAX_H; y++) {
         bool same = y < rows && rs[y] == w->row_x[y];
         w->row_still[y] = same ? (uint8_t)(w->row_still[y] < 255 ? w->row_still[y] + 1 : 255) : 0;
@@ -2953,7 +3473,12 @@ void wide_frame(Wide *w, Pce *p)
         const uint8_t *bl = vdc_row_bg_blank();
         bool all_black = true;
         for (int y = 0; y < p->vdc.fb_h && y < PCE_FB_MAX_H && all_black; y++) all_black = bl[y];
-        if (w->lim_seen && (lo != w->lim_lo || hi != w->lim_hi) && !all_black && !walk) {
+        /* (not limits closing in, within the old ones, to a room that fits the picture: the
+         * giant bat's hall starts at $300-$400 and closes to $300-$380 a few frames on, its
+         * map all drawn by the room start; calm then held the picture unshifted, and it
+         * scrolled with the camera for the whole fight instead of standing still) */
+        bool closes_to_fit = lo >= w->lim_lo && hi <= w->lim_hi && hi - lo <= 2 * ext;
+        if (w->lim_seen && (lo != w->lim_lo || hi != w->lim_hi) && !all_black && !walk && !closes_to_fit) {
             w->calm = true;
             w->calm_cam = cam;
             w->calm_black = false;
@@ -2964,8 +3489,18 @@ void wide_frame(Wide *w, Pce *p)
     }
     if (w->calm && (wrap(cam - w->calm_cam) >= 128 || wrap(cam - w->calm_cam) <= -128)) w->calm = false;
     beyond_door(w, p, s, cam, ext);
-    if (leave_side) shift_ease = 120, ease_side = -leave_side;   /* (leaving, and a while after: see picture_shift) */
-    int shift = scrolls ? picture_shift(w, r, drawn, left, right, ext, true) : 0;
+    /* (a leaving that blanked the whole picture, the next room built from nothing, has no
+     * picture to ease from: at the river's end (area $28 room 3 to 7) the new room came in at
+     * its left wall after its right end, and the whole picture slid 140 px over 47 frames) */
+    if (leave_side && s == RONDO_PLAYING) {
+        const uint8_t *bl = vdc_row_bg_blank();
+        bool all_blank = true;
+        for (int y = 0; y < p->vdc.fb_h && y < PCE_FB_MAX_H && all_blank; y++) all_blank = bl[y];
+        if (all_blank) leave_blank = true;
+    }
+    if (leave_side && !leave_blank) shift_ease = 120, ease_side = -leave_side;   /* (leaving, and a while after: see picture_shift) */
+    if (leave_blank) shift_ease = 0, ease_side = 0;
+    int shift = scrolls && !credits ? picture_shift(w, r, drawn, left, right, ext, true) : 0;
     /* leaving through a door: the side away from it drawn from VRAM as it was (leave_vram) */
     {
         /* (the scroll of the last picture drawn; as the leaving starts the game moves the
@@ -2986,12 +3521,21 @@ void wide_frame(Wide *w, Pce *p)
                 }
             }
         if (s == RONDO_PLAYING && r[0x31] == 0x03 && ext && (scrolls || walls)) {
+            /* (a door at the screen's edge with the camera standing still: area $2C room 6's
+             * locked door, Richter walking off the picture's left with the camera at $200. The
+             * door side was black all the way, waiting for the camera to move into the next
+             * part; it never does, the next room starts with a fade. Until the camera moves,
+             * both sides are the room as it was.) */
+            static int leave_cam;
+            static bool leave_moved;
             if (!leave_side) {
                 leave_side = (int16_t)(r[OBJ_XL] | r[OBJ_XH] << 8) < 128 ? -1 : 1;
                 memset(leave_dx, 0, sizeof leave_dx);
                 memset(leave_dy, 0, sizeof leave_dy);
+                leave_cam = drawn, leave_moved = false;
             }
-            vdc_set_side_vram(leave_vram, -leave_side, leave_dx, leave_dy);
+            if (drawn != leave_cam) leave_moved = true;
+            vdc_set_side_vram(leave_vram, leave_moved ? -leave_side : 2, leave_dx, leave_dy);
             if (walls) sides_kept(&p->vdc, true, drawn, -leave_side);
             vdc_set_side_kept(walls ? keep_l : NULL, walls ? keep_r : NULL, keep_first, keep_last);
             /* (and the door side's sprites: the next part's, the courtyard's trees) */
@@ -3005,11 +3549,21 @@ void wide_frame(Wide *w, Pce *p)
                 vdc_set_side_fade(keep_mirrored & (leave_side < 0 ? VDC_SIDE_RIGHT : VDC_SIDE_LEFT));
             }
         } else {
-            if (leave_side) shift_ease = 120;   /* (a leaving just ended: see picture_shift) */
+            if (leave_side && !leave_blank) shift_ease = 120;   /* (a leaving just ended: see picture_shift) */
             else if (shift_ease > 0 && ext && w->shift == picture_shift_to(w, r, drawn, left, right, ext, false)) shift_ease = 0;
             else if (shift_ease > 0) shift_ease--;
-            if (shift_ease <= 0) ease_side = 0;
+            /* (and while calm: past an area's end the game scrolls on into the next one and
+             * starts it at its wall with no room start (area
+             * $28 room 0 to 1): the picture is held unshifted, and past the new wall was black,
+             * 70 px of it, until the camera had gone 128 px; the part left behind there now,
+             * as it was before the next one's graphics came in) */
+            if (shift_ease <= 0 && !w->calm) ease_side = 0;
             leave_side = 0;
+            leave_blank = false;
+            int wall = 0;
+            if (ease_side && w->calm && room_scrolls(r))
+                wall = ease_side < 0 ? wrap(limit_lo(r) - drawn) : 256 + wrap(limit_hi(r) - drawn);
+            vdc_set_side_vram_wall(wall);
             if (ease_side) {
                 /* (easing: the room left behind still beside the new one, going off as the
                  * picture moves over; its copy kept) */
@@ -3030,6 +3584,16 @@ void wide_frame(Wide *w, Pce *p)
     if (!scrolls) w->inside_shift = 0;
     vdc_set_wide_shift(shift);
     w->shift = shift;
+    /* Dracula's second part, walkable: the sea's scroll is a wave of its own, not the camera's,
+     * so the shift that holds the arena still dragged it along as Richter walked (4:3 never
+     * moves): moved back by the shift */
+    /* (by line: the sea is the map's rows 32 on; dissolving back to the throne room, after the
+     * win, the lines show either, and the room's are scrolled to $100, the fight's camera,
+     * not to the camera either) */
+    {
+        bool sea = walk && s == RONDO_PLAYING && r[AREA] == 0x2E && r[ROOM] == 0x05;
+        vdc_set_bg_dx(sea ? -shift : 0, 256, 512, 0x100);   /* (scrolled as the camera would have it) */
+    }
     /* (no parallax in a walkable arena: flat_layers) */
     halve_patch(p, walk && walk_lo >= 0 && walk_flat);
     if (walk && walk_lo >= 0 && walk_flat) flat_layers(p->wram, walk_cam0, shift);
@@ -3153,16 +3717,43 @@ void wide_frame(Wide *w, Pce *p)
     scenery_loose = walk;
     bool filled = ext && show && scrolls && s == RONDO_PLAYING && scenery_fill(p, cam);
     bool orphans = ext && show && s == RONDO_PLAYING && orphans_fill(p, cam, filled);
-    vdc_set_map_fill(filled || orphans ? scenery : NULL);
+    bool hall = ext && !walls && s == RONDO_PLAYING && hall_fill_on(p, ext);   /* (the hall's left side, scrolling in) */
+    bool locked = limit_hi(r) == 0x100 || (walk && throne);   /* (the fight's lock: the corridor walked in through goes too) */
+    /* (not at once: the corridor dims to black over THRONE_DIM frames, then the wallpaper
+     * comes up from black over as many) */
+#define THRONE_DIM 20
+    static int lock_t;
+    lock_t = throne && locked && !walls ? (lock_t < 2 * THRONE_DIM ? lock_t + 1 : lock_t) : 0;
+    if (!hall && throne && ext && !walls && throne_room(r, &p->vdc)) hall = throne_fill_on(p, 0x100, locked && lock_t > THRONE_DIM);   /* (the throne room's sides) */
+    /* (the throne room's wallpaper faded as a band: kept 4:3 its sides are laid, walls; walked
+     * in, the walls stand where the room's ends are in the picture) */
+    {
+        int fy = 0, lx = -1, rx = 1 << 20, ty = throne_top(r, &p->vdc);
+        vdc_set_side_band_map(0, 0);
+        if (s == RONDO_PLAYING && ext && ty >= 0 && (walls || hall)) {
+            /* (by the lines that show the room's wallpaper: the sea dissolving back is not) */
+            vdc_set_side_band_map(ty * 8, (ty + THRONE_FLOOR) * 8);
+            int mh = (p->vdc.reg[9] & 0x40) ? 64 : 32;
+            fy = ((THRONE_FLOOR * 8 - vdc_row_map_y()[0]) & (mh * 8 - 1));
+            int orig = walls ? ext : ext - shift;
+            lx = walls ? orig : orig + wrap(0x100 - drawn);
+            rx = walls || locked ? lx + 256 : 1 << 20;
+        }
+        vdc_set_side_band(fy, lx, rx, ext);
+        if (walls || !lock_t) vdc_set_side_band_right(256, false);
+        else if (lock_t <= THRONE_DIM) vdc_set_side_band_right(256 * (THRONE_DIM - lock_t) / THRONE_DIM, true);
+        else vdc_set_side_band_right(256 * (lock_t - THRONE_DIM) / THRONE_DIM, false);
+    }
+    vdc_set_map_fill(hall || credits ? hall_fill : filled || orphans ? scenery : NULL);
     /* (a leftover's last column can stand in the 4:3 picture's first pixels: with no scenery
      * filled, the fill is drawn there too) */
-    vdc_set_map_fill_all((filled && walk) || (orphans && !filled));
+    vdc_set_map_fill_all(hall ? throne && walk : (filled && walk) || (orphans && !filled));   /* (the throne room walkable: its 256 pixels go past its ends too) */
 
     /* the door just come through kept in the wider picture (door_ghost) */
     door_ghost(p, w->want);   /* (the wanted width: a room's first frames are drawn 4:3) */
 
     p->vdc.wide = ext;
-    if (menu) {
+    if (menu || credits) {
         p->vdc.wide_x0 = 0;
         p->vdc.wide_x1 = 256 + 2 * ext;
     } else if (scrolls) {
@@ -3190,6 +3781,11 @@ void wide_frame(Wide *w, Pce *p)
             p->vdc.wide_x0 = 0;
             p->vdc.wide_x1 = 256 + 2 * ext;
         }
+        /* (but never the map's leftovers on the door side after a door into a room not
+         * drawn that far: stale_cut) */
+        int cut = stale_cut(p, orig, 256 + 2 * ext);
+        if (cut >= 0 && stale_side < 0 && p->vdc.wide_x0 < cut) p->vdc.wide_x0 = cut;
+        if (cut >= 0 && stale_side > 0 && p->vdc.wide_x1 > cut) p->vdc.wide_x1 = cut;
     } else {
         p->vdc.wide_x0 = 0;
         p->vdc.wide_x1 = 256 + 2 * ext;
@@ -3232,6 +3828,9 @@ void wide_off(Wide *w, Pce *p)
     move_generators(w, p, 0x40, 0x40);
     w->gen_r = w->gen_l = 0;
     vdc_set_wide_shift(0);
+    vdc_set_bg_dx(0, 0, 0, -1);
+    w->zoom = false;
+    vdc_set_side_band_map(0, 0);
     vdc_set_side_tiles(NULL, NULL);
     vdc_set_side_real(false);
     vdc_set_side_fade(0);
@@ -3240,6 +3839,7 @@ void wide_off(Wide *w, Pce *p)
     vdc_set_map_patch(NULL);
     vdc_set_hide_corner(false);
     vdc_set_side_vram(NULL, 0, NULL, NULL);
+    vdc_set_side_vram_wall(0);
     vdc_set_side_kept(NULL, NULL, 0, 0);
     halve_patch(p, false);
     vdc_set_map_fill(NULL);

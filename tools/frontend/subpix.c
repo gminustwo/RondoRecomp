@@ -40,6 +40,12 @@ static const uint8_t OBJECT_CODE[] = {0xBD, 0xD0, 0x2C, 0x18, 0x69, 0x40};      
 #define T_VALID 90             /* 1 once a build has been seen */
 #define STALE_FRAMES 4         /* a table built longer ago than this is not trusted */
 
+static bool with_camera[0x58];   /* (subpix_with_camera) */
+void subpix_with_camera(int slot, bool on)
+{
+    if (slot >= 0 && slot < (int)sizeof with_camera) with_camera[slot] = on;
+}
+
 static void (*chain)(Pce *, void *);   /* the dispatch hook that was there (widescreen's) */
 static void *chain_ctx;
 static bool watching;
@@ -71,6 +77,7 @@ static void on_entry(Pce *p, void *ctx)
             int slot = p->cpu.x, next = 0x3F - r[ENTRIES_LEFT];
             uint8_t c;
             if (slot >= HUD_FIRST) c = HUD;
+            else if (slot < (int)sizeof with_camera && with_camera[slot]) c = 0;
             else if (slot <= PLAYER_LAST || (r[OBJ_FLAGS + slot] & 1)) c = SCREEN;
             else c = r[OBJ_LAYER + slot] & 7;
             /* (from here on: the next object's own overwrite theirs) */

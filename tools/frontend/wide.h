@@ -43,6 +43,9 @@ typedef struct Wide {
                             * (arena_walk) */
     /* results of the last wide_frame(), for the frame that follows it */
     int active;            /* extension drawn (0 = original 4:3 picture) */
+    bool zoom;             /* the picture's original 256 pixels to be shown filling the wide
+                            * screen, its top and bottom cut alike (the ending's scenes: the
+                            * host scales them at the screen's own size, the frame keeps 4:3) */
     bool patched;          /* every background change is in place */
     int shift;             /* the picture's shift this frame (vdc_set_wide_shift) */
     int build_cam;         /* the camera as the game last built its sprites (hud_at_build) */

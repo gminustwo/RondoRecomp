@@ -120,19 +120,39 @@ static SDL_Texture *sharp_copy(Video *v, float dw, float dh)
     return v->sharp;
 }
 
+/* Video.zoom: of the picture, the 256 pixels in the middle, as many lines as keep their
+ * shape across the whole picture's place (the top and bottom cut alike); part is in the
+ * texture's pixels, kx of them a picture pixel across and ky down (not the same with Smooth
+ * scrolling's src_k). Scaled at the screen's own size, the zoom's uneven pixels are a screen
+ * pixel apart, not a picture pixel. */
+static void zoom_part(const Video *v, SDL_FRect *part)
+{
+    if (!v->zoom || v->src_wide <= 0 || v->src_w <= 256) return;
+    float kx = part->w / (float)v->src_w, ky = part->h / (float)v->src_h;
+    float h = (float)v->src_h * 256.0f / (float)v->src_w;
+    part->x += (float)v->src_wide * kx;
+    part->y += ((float)v->src_h - h) / 2.0f * ky;
+    part->w = 256.0f * kx;
+    part->h = h * ky;
+}
+
 /* The picture's texture for drawing it dw x dh with the chosen filter, and the part of it
  * that holds the picture. */
 static SDL_Texture *picture(Video *v, const Settings *s, float dw, float dh, SDL_FRect *part)
 {
     if (s->filter == FILTER_SHARP) {
-        SDL_Texture *t = sharp_copy(v, dw, dh);
+        /* (zoomed, the whole factor is for the part shown) */
+        float z = v->zoom && v->src_wide > 0 && v->src_w > 256 ? (float)v->src_w / 256.0f : 1.0f;
+        SDL_Texture *t = sharp_copy(v, dw * z, dh * z);
         if (t) {
             *part = (SDL_FRect){0, 0, (float)v->sharp_w, (float)v->sharp_h};
+            zoom_part(v, part);
             return t;
         }
     }
     SDL_SetTextureScaleMode(v->frame, s->filter == FILTER_SMOOTH ? SDL_SCALEMODE_LINEAR : SDL_SCALEMODE_NEAREST);
     *part = (SDL_FRect){0, 0, (float)(v->src_w * v->src_k), (float)v->src_h};
+    zoom_part(v, part);
     return v->frame;
 }
 
@@ -361,6 +381,7 @@ static bool draw_effect(Video *v, const Settings *s, SDL_FRect dst)
         }
         if (v->glow && v->blur_a) {
             SDL_FRect src = {0, 0, (float)(v->src_w * v->src_k), (float)v->src_h};
+            zoom_part(v, &src);
             SDL_SetTextureScaleMode(v->frame, SDL_SCALEMODE_LINEAR);
             SDL_SetRenderTarget(ren, v->glow);
             SDL_RenderTexture(ren, v->frame, &src, NULL);
@@ -388,6 +409,7 @@ SDL_FRect video_draw(Video *v, const Settings *s)
     SDL_GetRenderOutputSize(ren, &ww, &wh);
     SDL_FRect dst = place(v, s, ww, wh);
     SDL_FRect src = {0, 0, (float)(v->src_w * v->src_k), (float)v->src_h};
+    zoom_part(v, &src);   /* (the blurred sides from the part shown) */
     v->shown_w = dst.w;
 
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
