@@ -87,7 +87,9 @@ Currently Windows, Linux x86 (Steam Deck) and macOS (Apple silicon, macOS 15 or 
 > If you want support for a different platform and want to contribute, please feel free to put in a pull request to add that support in.
 
 ## Issues
-If you have any bugs to report or issues, please use the issues tab to request what's happening. Include as much info as you can. "Game won't work for me" with no info will be closed.
+If you have any bugs to report or issues, please use the [Issues tab](https://github.com/gminustwo/RondoRecomp/issues) to report what's happening. Include as much info as you can. "Game won't work for me" with no info will be closed.
+
+Ideas and feature requests go on [Discussions > Feature Requests](https://github.com/gminustwo/RondoRecomp/discussions/categories/feature-requests), where others can upvote them; if someone asked already, upvote theirs.
 
 ## Game Versions Supported
 RondoRecomp works with four releases of *Rondo of Blood*:
