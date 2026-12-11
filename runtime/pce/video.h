@@ -184,6 +184,9 @@ void vdc_bat_written_clear(void);
  * as for vdc_set_side_tiles); short of them, that map's own columns. NULL: off. */
 void vdc_set_side_kept(const uint16_t *left, const uint16_t *right, int first, int last);
 void vdc_set_side_vram(const uint16_t *vram, int side, const int16_t *dx, const int16_t *dy);
+/* Side VRAM only past a wall: the picture X (as the original 256 pixels count it: < 0 on the
+ * left, > 256 on the right) the room's wall stands at; 0 = the whole side. */
+void vdc_set_side_vram_wall(int wall);
 const uint16_t *vdc_row_map_y(void);
 /* Sprite pixels (host-side, like the above): 1 where the last picture shows a sprite's pixel
  * (in front of the background, or over its colour 0), PCE_FB_MAX_W a row (graphic

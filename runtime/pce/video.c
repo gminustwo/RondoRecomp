@@ -339,6 +339,8 @@ void vdc_set_side_kept(const uint16_t *left, const uint16_t *right, int first, i
     kept_first = first;
     kept_last = last;
 }
+static int side_vram_wall;   /* 0: the whole side; else picture X (as x0 + x) the wall stands at */
+void vdc_set_side_vram_wall(int wall) { side_vram_wall = wall; }
 void vdc_set_side_vram(const uint16_t *vram, int side, const int16_t *dx, const int16_t *dy)
 {
     side_vram = vram;
@@ -452,7 +454,8 @@ static void render_bg(Vdc *d, int y, int x0, int w, uint16_t *out, int line)
         map = own_map;
         int prow = row, srow = py >> 3;
         bool on_vram = false;
-        if (side_vram && (side_vram_side < 0 ? x0 + x < 0 : x0 + x >= 256)) {
+        if (side_vram && (side_vram_side < 0 ? x0 + x < (side_vram_wall && side_vram_wall < 0 ? side_vram_wall : 0)
+                                             : x0 + x >= (side_vram_wall > 256 ? side_vram_wall : 256))) {
             int spy = (y + side_vram_dy[line] + side_vram_jy) & (mh * 8 - 1);
             on_vram = true;
             srow = spy >> 3;
@@ -569,6 +572,11 @@ static void render_sprites(Vdc *d, int y, int x0, int w, uint16_t *out)
             if (x < 0 || x >= w) continue;
             int cc = xflip ? sw - 1 - c : c;
             int cell = pattern + (r >> 4) * 2 + (cc >> 4);
+            /* (patterns $200-$3FF lie past the 32K words of VRAM: nothing there, as on the
+             * console. Wrapped round, they drew whatever the low VRAM held: the ferryman's
+             * text box (the river's end, area $28 room 7) keeps six entries at pattern $3FF,
+             * attr $FF8F, which showed as green boxes and a blue cross by its text) */
+            if (cell >= 0x200) continue;
             uint32_t a = ((uint32_t)cell * 64 + (r & 15)) & 0x7FFF;
             int bit = 15 - (cc & 15);
             int col = ((d->vram[a] >> bit) & 1) | ((d->vram[(a + 16) & 0x7FFF] >> bit) & 1) << 1 |
